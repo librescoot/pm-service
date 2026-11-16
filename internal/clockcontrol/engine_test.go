@@ -711,6 +711,7 @@ func TestSingleHoldoverSampleUsesSkewBoundForStep(t *testing.T) {
 
 func TestControlSocketTransportAndSuspendUnknown(t *testing.T) {
 	e, clock, chrony, _, statePath := newTestEngine(t)
+	chrony.t = Tracking{}
 	dir := t.TempDir()
 	datagram, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: filepath.Join(dir, "user.sock"), Net: "unixgram"})
 	if err != nil {
@@ -958,7 +959,7 @@ func TestPersistedNRFSampleExpiresAndDoesNotCrossBoot(t *testing.T) {
 	}
 }
 
-func TestUnknownHoldoverDoesNotReconcileAgainstReplacementSample(t *testing.T) {
+func TestUnknownHoldoverRejectsReplacementSample(t *testing.T) {
 	e, c, ch, _, _ := newTestEngine(t)
 	now, boot, _ := c.Now()
 	first := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.Add(time.Hour).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
@@ -973,14 +974,14 @@ func TestUnknownHoldoverDoesNotReconcileAgainstReplacementSample(t *testing.T) {
 	c.advance(time.Second, time.Second)
 	now, boot, _ = c.Now()
 	replacement := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.Add(time.Second).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
-	if err := e.Submit(replacement); err != nil {
-		t.Fatal(err)
+	if err := e.Submit(replacement); err == nil {
+		t.Fatal("user sample admitted with unresolved step")
 	}
 	c.advance(10*time.Second, 10*time.Second)
 	ch.t = Tracking{Valid: false}
 	e.refresh(context.Background())
-	if e.Status().Outcome != "unknown" {
-		t.Fatal("replacement evidence reconciled old dispatch", e.Status())
+	if e.Status().Outcome != "reconciled" {
+		t.Fatal("original dispatch evidence did not reconcile", e.Status())
 	}
 }
 
@@ -1277,5 +1278,58 @@ func TestHealthyNTPQualitySurvivesNormalPollInterval(t *testing.T) {
 	clock.advance(ntpMaxAge, ntpMaxAge)
 	if q := e.Status(); q.Source != "unknown" || q.External {
 		t.Fatal(q)
+	}
+}
+
+func TestLateExplicitUserSampleStepsOnce(t *testing.T) {
+	e, clock, ch, _, _ := newTestEngine(t)
+	ch.t = Tracking{}
+	clock.advance(91*time.Second, 91*time.Second)
+	now, boot, _ := clock.Now()
+	req := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.Add(time.Hour).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
+	if err := e.Submit(req); err != nil {
+		t.Fatal(err)
+	}
+	ch.t = Tracking{Source: SourceUser, Age: time.Second, Residual: 3600, Uncertainty: 1, Valid: true}
+	e.RefreshIfStale(context.Background(), 0)
+	if ch.count() != 1 {
+		t.Fatal("user step missing")
+	}
+	ch.done <- nil
+	waitOutcome(t, e, "completed")
+	if err := e.Submit(req); err == nil {
+		t.Fatal("reused sample admitted")
+	}
+	e.RefreshIfStale(context.Background(), 0)
+	if ch.count() != 1 {
+		t.Fatal("user step repeated")
+	}
+}
+
+func TestRunPollsForAdmittedLateUserSample(t *testing.T) {
+	e, clock, _, _, _ := newTestEngine(t)
+	counter := &countingChrony{}
+	counter.t = Tracking{Source: "ntp", External: true, Age: time.Second, Residual: .01, Uncertainty: .1, Valid: true}
+	counter.done = make(chan error, 1)
+	e.chrony = counter
+	e.RefreshIfStale(context.Background(), 0)
+	clock.advance(91*time.Second, 91*time.Second)
+	now, boot, _ := clock.Now()
+	req := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.Add(time.Hour).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
+	if err := e.Submit(req); err != nil {
+		t.Fatal(err)
+	}
+	counter.mu.Lock()
+	counter.t = Tracking{Source: SourceUser, Age: time.Second, Residual: 3600, Uncertainty: 1, Valid: true}
+	counter.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.run(ctx, 10*time.Millisecond); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitOutcome(t, e, "in-flight")
+	counter.done <- nil
+	waitOutcome(t, e, "completed")
+	if counter.count() != 1 {
+		t.Fatal("user correction repeated")
 	}
 }

@@ -229,6 +229,14 @@ func (e *Engine) Submit(r Request) error {
 	if r.Source != SourceNRF && r.Source != SourceGPS && r.Source != SourceUser {
 		return errors.New("unknown source")
 	}
+	if r.Source == SourceUser {
+		if e.state.Outcome == "unknown" || e.state.Outcome == "in-flight" {
+			return errors.New("clock step unresolved")
+		}
+		if previous, ok := e.samples[SourceUser]; ok && r.ReceiptBootNS <= previous.receipt {
+			return errors.New("user sample already submitted")
+		}
+	}
 	q := e.statusLocked()
 	now, bt, err = e.clock.Now()
 	if err != nil {
@@ -277,6 +285,12 @@ func (e *Engine) Submit(r Request) error {
 	}
 	e.samples[r.Source] = sample{r.ReceiptBootNS, r.SampleAgeNS, r.UncertaintyNS}
 	e.state.Samples[r.Source] = persistedSample{r.ReceiptBootNS, r.SampleAgeNS, r.UncertaintyNS}
+	if r.Source == SourceUser {
+		e.state.Episode = "user"
+		e.state.Deadline = int64(bt + sampleMaxAge)
+		e.state.Outcome = "available"
+		e.state.Attempts = 0
+	}
 	if err = e.save(); err != nil {
 		delete(e.samples, r.Source)
 		delete(e.state.Samples, r.Source)
@@ -396,6 +410,9 @@ func (e *Engine) refresh(ctx context.Context) {
 		return
 	}
 	if e.state.Preparing {
+		return
+	}
+	if e.state.Episode == "user" && int64(bt) < e.state.Deadline && t.Source != SourceUser {
 		return
 	}
 	lateExternal := t.External && !e.state.LateUsed
@@ -520,6 +537,12 @@ func (e *Engine) recoveryRefreshNeeded() bool {
 	}
 	if e.state.Outcome == "unknown" {
 		return true
+	}
+	if e.state.Episode == "user" && e.state.Outcome == "available" {
+		_, bt, err := e.clock.Now()
+		if err == nil && int64(bt) < e.state.Deadline {
+			return true
+		}
 	}
 	if e.state.ExternalEstablished {
 		return false
