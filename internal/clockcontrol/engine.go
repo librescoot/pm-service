@@ -568,7 +568,7 @@ func (e *Engine) Prepare(ctx context.Context) error {
 	if !e.state.Preparing {
 		return errors.New("suspend preparation cancelled")
 	}
-	if e.state.Outcome == "unknown" || e.state.Outcome == "in-flight" {
+	if e.state.Outcome == "in-flight" {
 		e.state.Preparing = false
 		if err := e.save(); err != nil {
 			return err
@@ -638,8 +638,10 @@ func (e *Engine) Resume(boot string, generation uint64) error {
 		e.state.ExternalAfterBoot = int64(bt)
 		e.state.Episode = "resume"
 		e.state.Deadline = int64(bt + episodeWindow)
-		e.state.Outcome = "available"
-		e.state.Attempts = 0
+		if e.state.Outcome != "unknown" {
+			e.state.Outcome = "available"
+			e.state.Attempts = 0
+		}
 	}
 	if err = e.save(); err != nil {
 		e.state = old

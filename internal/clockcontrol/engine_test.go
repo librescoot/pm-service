@@ -196,8 +196,11 @@ func TestUnknownPrepareAndReconciliation(t *testing.T) {
 	waitOutcome(t, e, "unknown")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if e.Prepare(ctx) == nil || e.Status().Preparing {
-		t.Fatal("unknown allowed suspend")
+	if err := e.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Abort(); err != nil {
+		t.Fatal(err)
 	}
 	c.advance(11*time.Second, 11*time.Second)
 	ch.mu.Lock()
@@ -766,8 +769,11 @@ func TestControlSocketTransportAndSuspendUnknown(t *testing.T) {
 	}
 	chrony.done <- errors.New("response lost")
 	waitOutcome(t, e, "unknown")
-	if r := call(Request{Op: "prepare"}); r.OK || r.Quality.Preparing {
-		t.Fatal("unknown outcome allowed suspend", r)
+	if r := call(Request{Op: "prepare"}); !r.OK || !r.Quality.Preparing {
+		t.Fatal("unknown outcome blocked suspend", r)
+	}
+	if r := call(Request{Op: "abort"}); !r.OK {
+		t.Fatal(r)
 	}
 	cancel()
 	if err := <-done; err != nil {
@@ -921,8 +927,8 @@ func TestUnknownNRFStepDoesNotReconcileWithoutObservedMovement(t *testing.T) {
 	if q := e.Status(); q.Outcome != "unknown" || ch.count() != 1 {
 		t.Fatal(q, ch.count())
 	}
-	if err := e.Prepare(context.Background()); err == nil {
-		t.Fatal("unresolved outcome permitted suspend")
+	if err := e.Prepare(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1216,5 +1222,47 @@ func TestRunThrottlesPollingAfterRecoveryWindow(t *testing.T) {
 	counter.mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("got %d queries, want 1", calls)
+	}
+}
+
+func TestUnknownOfflineStepAllowsSuspendAcrossRestartAndReconciles(t *testing.T) {
+	e, clock, ch, ref, path := newTestEngine(t)
+	ch.t = Tracking{}
+	now, boot, _ := clock.Now()
+	if err := e.Submit(Request{BootID: "boot", Generation: 1, Source: SourceNRF, UTCUnixNS: now.Add(time.Hour).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	ch.t = Tracking{Source: SourceNRF, Age: time.Second, Residual: 3600, Uncertainty: 1, Valid: true}
+	e.RefreshIfStale(context.Background(), 0)
+	ch.done <- errors.New("response lost")
+	waitOutcome(t, e, "unknown")
+	clock.advance(24*time.Hour, 24*time.Hour)
+	ch.t = Tracking{}
+	restarted, err := NewEngine(path, "boot", clock, ch, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Prepare(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(0, 5*time.Second)
+	if err := restarted.Resume("boot", 1); err != nil {
+		t.Fatal(err)
+	}
+	if q := restarted.Status(); q.Outcome != "unknown" {
+		t.Fatalf("lost unknown outcome: %+v", q)
+	}
+	restarted.RefreshIfStale(context.Background(), 0)
+	if ch.count() != 1 {
+		t.Fatal("replayed unknown step")
+	}
+	clock.advance(10*time.Second, 10*time.Second)
+	ch.t = Tracking{Source: "ntp", External: true, Age: time.Second, Residual: .01, Uncertainty: .1, Valid: true}
+	restarted.RefreshIfStale(context.Background(), 0)
+	if q := restarted.Status(); q.Outcome != "reconciled" {
+		t.Fatalf("not reconciled: %+v", q)
+	}
+	if ch.count() != 1 {
+		t.Fatal("replayed unknown step")
 	}
 }
