@@ -169,8 +169,8 @@ fields are rejected. The response contains `ok`, optional `error`, and `quality`
   snapshot of recovery admission;
   a later submission is rechecked against the deadline and current state.
   Established external time disables nRF recovery across ordinary restarts and
-  no-loss resume. A resume with detected wall-clock loss opens a new recovery
-  generation; pre-resume tracking cannot re-establish external trust. `external` identifies a selected NTP or GPS source, not an
+  no-loss resume. A coordinated resume with detected wall-clock loss opens a new recovery
+  generation; pre-resume tracking cannot re-establish external trust in that generation. `external` identifies a selected NTP or GPS source, not an
   unconditional trust assertion. NTP classification also checks the selected
   peer's reference ID using `chronyc ntpdata`, excluding local references.
   PM accepts selected NTP, GPS or user time for calendar use when residual plus
