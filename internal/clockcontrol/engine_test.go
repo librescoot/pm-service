@@ -959,8 +959,8 @@ func TestPersistedNRFSampleExpiresAndDoesNotCrossBoot(t *testing.T) {
 	}
 }
 
-func TestUnknownHoldoverRejectsReplacementSample(t *testing.T) {
-	e, c, ch, _, _ := newTestEngine(t)
+func TestNewUserCorrectionAfterUnknownDoesNotReplay(t *testing.T) {
+	e, c, ch, ref, path := newTestEngine(t)
 	now, boot, _ := c.Now()
 	first := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.Add(time.Hour).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
 	if err := e.Submit(first); err != nil {
@@ -968,21 +968,70 @@ func TestUnknownHoldoverRejectsReplacementSample(t *testing.T) {
 	}
 	ch.t = Tracking{Source: SourceUser, Residual: 3600, Uncertainty: 1, Valid: true}
 	e.refresh(context.Background())
-	c.advance(time.Hour, 0)
-	ch.done <- errors.New("lost reply")
-	waitOutcome(t, e, "unknown")
 	c.advance(time.Second, time.Second)
 	now, boot, _ = c.Now()
-	replacement := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.Add(time.Second).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
-	if err := e.Submit(replacement); err == nil {
-		t.Fatal("user sample admitted with unresolved step")
+	next := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.Add(2 * time.Hour).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
+	if err := e.Submit(next); err == nil {
+		t.Fatal("in-flight replacement accepted")
 	}
-	c.advance(10*time.Second, 10*time.Second)
-	ch.t = Tracking{Valid: false}
+	ch.done <- errors.New("lost reply")
+	waitOutcome(t, e, "unknown")
+	c.advance(time.Minute, time.Minute)
+	ch.t = Tracking{}
+	restarted, err := NewEngine(path, "boot", c, ch, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.refresh(context.Background())
+	if err := restarted.Submit(first); err == nil {
+		t.Fatal("same sample replayed")
+	}
+	now, boot, _ = c.Now()
+	next.UTCUnixNS = now.Add(2 * time.Hour).UnixNano()
+	next.ReceiptBootNS = int64(boot)
+	if err := restarted.Submit(next); err != nil {
+		t.Fatal(err)
+	}
+	ch.t = Tracking{Source: SourceUser, Residual: 7200, Uncertainty: 1, Valid: true}
+	restarted.refresh(context.Background())
+	if ch.count() != 2 {
+		t.Fatalf("new request steps=%d", ch.count())
+	}
+	ch.done <- nil
+	waitOutcome(t, restarted, "completed")
+	restarted.refresh(context.Background())
+	if err := restarted.Submit(next); err == nil || ch.count() != 2 {
+		t.Fatal("new request replayed")
+	}
+}
+
+func TestRapidUserReplacementWaitsForMatchingChronyCorrection(t *testing.T) {
+	e, c, ch, _, _ := newTestEngine(t)
+	now, boot, _ := c.Now()
+	first := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.Add(time.Hour).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
+	if err := e.Submit(first); err != nil {
+		t.Fatal(err)
+	}
+	c.advance(time.Second, time.Second)
+	now, boot, _ = c.Now()
+	next := first
+	next.ReceiptBootNS = int64(boot)
+	next.UTCUnixNS = now.Add(2 * time.Hour).UnixNano()
+	if err := e.Submit(next); err != nil {
+		t.Fatal(err)
+	}
+	ch.t = Tracking{Source: SourceUser, Age: time.Second, Residual: 3600, Uncertainty: 1, Valid: true}
 	e.refresh(context.Background())
-	if e.Status().Outcome != "reconciled" {
-		t.Fatal("original dispatch evidence did not reconcile", e.Status())
+	if ch.count() != 0 || e.Status().Source != "unknown" {
+		t.Fatal("older selection spent new request", e.Status())
 	}
+	ch.t.Residual = 7200
+	e.refresh(context.Background())
+	if ch.count() != 1 {
+		t.Fatal("matching correction not dispatched")
+	}
+	ch.done <- nil
+	waitOutcome(t, e, "completed")
 }
 
 func TestRetainedNRFDoesNotDispatchAfterExternalEstablishment(t *testing.T) {
@@ -1356,5 +1405,41 @@ func TestUserSubmissionInvalidatesPriorQualityUntilSelected(t *testing.T) {
 	e.RefreshIfStale(context.Background(), 0)
 	if q := e.Status(); q.Source != SourceUser || q.External {
 		t.Fatalf("selected user quality: %+v", q)
+	}
+}
+
+type failingRef struct{}
+
+func (failingRef) Send(string, time.Time, float64) error { return errors.New("socket unavailable") }
+
+func TestFailedUserReplacementDoesNotPermitOldSampleReplay(t *testing.T) {
+	e, c, ch, ref, path := newTestEngine(t)
+	now, boot, _ := c.Now()
+	old := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.Add(time.Hour).UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
+	if err := e.Submit(old); err != nil {
+		t.Fatal(err)
+	}
+	ch.t = Tracking{Source: SourceUser, Residual: 3600, Uncertainty: 1, Valid: true}
+	e.refresh(context.Background())
+	ch.done <- errors.New("lost")
+	waitOutcome(t, e, "unknown")
+	c.advance(time.Second, time.Second)
+	now, boot, _ = c.Now()
+	next := old
+	next.ReceiptBootNS = int64(boot)
+	next.UTCUnixNS = now.Add(2 * time.Hour).UnixNano()
+	e.ref = failingRef{}
+	if err := e.Submit(next); err == nil {
+		t.Fatal("failed delivery accepted")
+	}
+	restarted, err := NewEngine(path, "boot", c, ch, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Submit(old); err == nil {
+		t.Fatal("old request replayed after failed replacement")
+	}
+	if ch.count() != 1 {
+		t.Fatal("old step repeated")
 	}
 }

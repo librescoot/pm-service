@@ -29,6 +29,8 @@ func TestChronydSOCKSelection(t *testing.T) {
 	}{
 		{SourceNRF, "NRF1", "1", "minsamples 1 maxsamples 1", 21600},
 		{SourceUser, "USR1", "1", "minsamples 1 maxsamples 1", .1},
+		{SourceUser, "USR1", "1", "minsamples 1 maxsamples 1", 21600},
+		{SourceUser, "USR1", "1", "minsamples 1 maxsamples 1", -21600},
 		{SourceGPS, "GPS1", "4", "minsamples 4 maxsamples 8", 21600},
 		{SourceGPS, "GPS1", "4", "minsamples 4 maxsamples 8", -21600},
 	} {
@@ -98,7 +100,7 @@ func TestChronydSOCKSelection(t *testing.T) {
 					submitted = true
 				}
 				engine.refresh(ctx)
-				if tc.source == SourceUser {
+				if tc.source == SourceUser && tc.offset == .1 {
 					q := engine.Status()
 					if q.Source == SourceUser && !q.External && q.AgeNS <= int64(sampleMaxAge) && q.UncertaintySeconds+math.Abs(q.ResidualSeconds) <= 5 {
 						if _, err := os.Stat(marker); !os.IsNotExist(err) {

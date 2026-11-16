@@ -41,16 +41,20 @@ type state struct {
 	DispatchResidual     float64                    `json:"dispatch_residual_seconds"`
 	DispatchSource       string                     `json:"dispatch_source"`
 	DispatchSample       persistedSample            `json:"dispatch_sample"`
+	LastUserReceipt      int64                      `json:"last_user_receipt_boot_ns"`
+	LastUserValid        bool                       `json:"last_user_receipt_valid"`
 	Samples              map[string]persistedSample `json:"samples,omitempty"`
 }
 type sample struct {
 	receipt, age int64
 	uncertainty  int64
+	utc          int64
 }
 type persistedSample struct {
 	Receipt     int64 `json:"receipt_boot_ns"`
 	Age         int64 `json:"age_ns"`
 	Uncertainty int64 `json:"uncertainty_ns"`
+	UTC         int64 `json:"utc_unix_ns,omitempty"`
 }
 type Engine struct {
 	mu          sync.Mutex
@@ -135,9 +139,16 @@ func NewEngine(path, boot string, clock Clock, chrony Chrony, ref Refclock) (*En
 	if e.state.Samples == nil {
 		e.state.Samples = make(map[string]persistedSample)
 	}
+	if !e.state.LastUserValid {
+		if previous, ok := e.state.Samples[SourceUser]; ok {
+			e.state.LastUserReceipt, e.state.LastUserValid = previous.Receipt, true
+		} else if e.state.DispatchSource == SourceUser && e.state.DispatchBoot != 0 {
+			e.state.LastUserReceipt, e.state.LastUserValid = e.state.DispatchSample.Receipt, true
+		}
+	}
 	for source, s := range e.state.Samples {
 		if (source == SourceNRF || source == SourceGPS || source == SourceUser) && s.Receipt >= 0 && s.Age >= 0 && s.Age <= int64(sampleMaxAge) && s.Uncertainty >= 0 && s.Uncertainty <= int64(3*time.Second) {
-			e.samples[source] = sample{s.Receipt, s.Age, s.Uncertainty}
+			e.samples[source] = sample{s.Receipt, s.Age, s.Uncertainty, s.UTC}
 		}
 	}
 	if err = persist(path, e.state); err != nil {
@@ -230,10 +241,10 @@ func (e *Engine) Submit(r Request) error {
 		return errors.New("unknown source")
 	}
 	if r.Source == SourceUser {
-		if e.state.Outcome == "unknown" || e.state.Outcome == "in-flight" {
-			return errors.New("clock step unresolved")
+		if e.state.Outcome == "in-flight" || e.inFlight != nil {
+			return errors.New("clock step in progress")
 		}
-		if previous, ok := e.samples[SourceUser]; ok && r.ReceiptBootNS <= previous.receipt {
+		if e.state.LastUserValid && r.ReceiptBootNS <= e.state.LastUserReceipt {
 			return errors.New("user sample already submitted")
 		}
 	}
@@ -283,9 +294,10 @@ func (e *Engine) Submit(r Request) error {
 	if err = e.ref.Send(r.Source, now, offset); err != nil {
 		return err
 	}
-	e.samples[r.Source] = sample{r.ReceiptBootNS, r.SampleAgeNS, r.UncertaintyNS}
-	e.state.Samples[r.Source] = persistedSample{r.ReceiptBootNS, r.SampleAgeNS, r.UncertaintyNS}
+	e.samples[r.Source] = sample{r.ReceiptBootNS, r.SampleAgeNS, r.UncertaintyNS, r.UTCUnixNS}
+	e.state.Samples[r.Source] = persistedSample{r.ReceiptBootNS, r.SampleAgeNS, r.UncertaintyNS, r.UTCUnixNS}
 	if r.Source == SourceUser {
+		e.state.LastUserReceipt, e.state.LastUserValid = r.ReceiptBootNS, true
 		e.quality = Quality{Source: "unknown"}
 		e.state.Episode = "user"
 		e.state.Deadline = int64(bt + sampleMaxAge)
@@ -338,7 +350,7 @@ func (e *Engine) refresh(ctx context.Context) {
 	// the unknown-outcome wait expires. The observed wall/BOOTTIME movement
 	// can still establish that the admitted correction was applied.
 	if e.state.Outcome == "unknown" && (e.state.DispatchSource == SourceNRF || e.state.DispatchSource == SourceUser) && e.state.DispatchUTC != 0 && int64(bt)-e.state.DispatchBoot >= int64(10*time.Second) {
-		if s, ok := e.samples[e.state.DispatchSource]; ok && (persistedSample{s.receipt, s.age, s.uncertainty}) == e.state.DispatchSample && int64(bt) >= s.receipt && int64(bt)-s.receipt <= int64(sampleMaxAge)-s.age {
+		if s, ok := e.samples[e.state.DispatchSource]; ok && (persistedSample{s.receipt, s.age, s.uncertainty, s.utc}) == e.state.DispatchSample && int64(bt) >= s.receipt && int64(bt)-s.receipt <= int64(sampleMaxAge)-s.age {
 			wallElapsed := now.Sub(time.Unix(0, e.state.DispatchUTC)).Seconds()
 			bootElapsed := time.Duration(int64(bt) - e.state.DispatchBoot).Seconds()
 			if math.Abs(wallElapsed-bootElapsed-e.state.DispatchResidual) < 0.1 {
@@ -365,6 +377,12 @@ func (e *Engine) refresh(ctx context.Context) {
 			return
 		}
 		age := int64(bt) - s.receipt + s.age
+		// A recently selected older user sample can still satisfy the age test.
+		// Do not spend the new correction on materially different tracking.
+		if t.Source == SourceUser && (s.utc <= 0 || s.utc > math.MaxInt64-age || math.Abs(t.Residual-time.Unix(0, s.utc+age).Sub(now).Seconds()) > 5) {
+			e.quality = Quality{Source: "unknown"}
+			return
+		}
 		if t.Age > time.Duration(age)+2*time.Second {
 			e.quality = Quality{Source: "unknown"}
 			return
@@ -449,7 +467,7 @@ func (e *Engine) refresh(ctx context.Context) {
 	e.state.DispatchSource = t.Source
 	e.state.DispatchSample = persistedSample{}
 	if s, ok := e.samples[t.Source]; ok {
-		e.state.DispatchSample = persistedSample{s.receipt, s.age, s.uncertainty}
+		e.state.DispatchSample = persistedSample{s.receipt, s.age, s.uncertainty, s.utc}
 	}
 	if e.save() != nil {
 		e.state = old

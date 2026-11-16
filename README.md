@@ -205,7 +205,7 @@ fields are rejected. The response contains `ok`, optional `error`, and `quality`
   completes it using the token obtained before preparation and increments the
   generation even if no clock loss was found. Producers must fetch the new token.
 
-Initial, resume and late-source episodes have a 90-second admission window. An accepted explicit user sample opens a 30-second user episode. A selected fresh source, residual of
+Initial, resume and late-source episodes have a 90-second admission window. A new explicit user sample opens a 30-second user episode even after a historical unknown outcome; an active command and duplicate samples are still rejected. User tracking must agree with the requested UTC within five seconds before publishing quality or dispatching a correction. A selected fresh source, residual of
 at least one second, and uncertainty at most five seconds are required for the
 one immediate, parameterless `chronyc makestep`. A second known pre-dispatch
 start failure exhausts the attempt. A timeout or other error after process start
