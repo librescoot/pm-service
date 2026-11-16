@@ -1333,3 +1333,28 @@ func TestRunPollsForAdmittedLateUserSample(t *testing.T) {
 		t.Fatal("user correction repeated")
 	}
 }
+
+func TestUserSubmissionInvalidatesPriorQualityUntilSelected(t *testing.T) {
+	e, clock, ch, _, _ := newTestEngine(t)
+	ch.t = Tracking{Source: "ntp", External: true, Age: time.Second, Residual: .01, Uncertainty: .1, Valid: true}
+	e.RefreshIfStale(context.Background(), 0)
+	now, boot, _ := clock.Now()
+	req := Request{BootID: "boot", Generation: 1, Source: SourceUser, UTCUnixNS: now.UnixNano(), ReceiptBootNS: int64(boot), UncertaintyNS: int64(time.Second)}
+	if err := e.Submit(req); err != nil {
+		t.Fatal(err)
+	}
+	if q := e.Status(); q.Source != "unknown" {
+		t.Fatalf("submission retained cached quality: %+v", q)
+	}
+	ch.t = Tracking{Source: SourceUser, Age: 10 * time.Second, Residual: .01, Valid: true}
+	e.RefreshIfStale(context.Background(), 0)
+	if q := e.Status(); q.Source != "unknown" {
+		t.Fatalf("old selected user sample accepted: %+v", q)
+	}
+	clock.advance(time.Second, time.Second)
+	ch.t.Age = time.Second
+	e.RefreshIfStale(context.Background(), 0)
+	if q := e.Status(); q.Source != SourceUser || q.External {
+		t.Fatalf("selected user quality: %+v", q)
+	}
+}

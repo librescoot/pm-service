@@ -3,6 +3,7 @@ package clockcontrol
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -27,6 +28,7 @@ func TestChronydSOCKSelection(t *testing.T) {
 		offset                         float64
 	}{
 		{SourceNRF, "NRF1", "1", "minsamples 1 maxsamples 1", 21600},
+		{SourceUser, "USR1", "1", "minsamples 1 maxsamples 1", .1},
 		{SourceGPS, "GPS1", "4", "minsamples 4 maxsamples 8", 21600},
 		{SourceGPS, "GPS1", "4", "minsamples 4 maxsamples 8", -21600},
 	} {
@@ -75,6 +77,13 @@ func TestChronydSOCKSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.source == SourceUser {
+				engine.state.Deadline = 0
+				engine.refresh(ctx)
+				if q := engine.Status(); q.Source == SourceUser {
+					t.Fatalf("user quality before submit: %+v", q)
+				}
+			}
 			submitted := false
 			for deadline := time.Now().Add(12 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
 				if !submitted || tc.source == SourceGPS {
@@ -89,6 +98,15 @@ func TestChronydSOCKSelection(t *testing.T) {
 					submitted = true
 				}
 				engine.refresh(ctx)
+				if tc.source == SourceUser {
+					q := engine.Status()
+					if q.Source == SourceUser && !q.External && q.AgeNS <= int64(sampleMaxAge) && q.UncertaintySeconds+math.Abs(q.ResidualSeconds) <= 5 {
+						if _, err := os.Stat(marker); !os.IsNotExist(err) {
+							t.Fatalf("unexpected step: %v", err)
+						}
+						return
+					}
+				}
 				if engine.Status().Outcome == "completed" {
 					steps, err := os.ReadFile(marker)
 					if err != nil || string(steps) != "step\n" {

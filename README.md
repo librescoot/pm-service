@@ -24,7 +24,7 @@ The service consumes list commands from `scooter:power`:
 
 Explicit `hibernate`, `hibernate-manual`, and `hibernate-for:<seconds>` requests are accepted only in `parked` or `stand-by`. Ordinary explicit requests use the manual-hibernation priority. From `parked`, PM records the intent and asks vehicle-service to prepare a graceful shutdown; actual power-off still requires `stand-by`. Timed preparation preserves its duration and requires the nRF to echo that duration. No GPS fix or wall-clock synchronization is needed for a relative timed request.
 
-`hibernate-auto`, the idle timer, reserve-power protection, and scheduled hibernation do not initiate vehicle locking. Scheduled hibernation waits for external time validation after PM starts, then trusts the clock as long as it keeps pace with elapsed boot time. Normal NTP polling intervals, loss of GPS or network access, and an unavailable clock coordinator do not revoke that calendar trust. A clock that falls behind elapsed boot time by more than two minutes, including time lost during suspend, requires revalidation. Deferred hibernation keeps its original wake-by deadline.
+`hibernate-auto`, the idle timer, reserve-power protection, and scheduled hibernation do not initiate vehicle locking. Scheduled hibernation waits for usable NTP, GPS, or explicitly supplied user time after PM starts, then trusts the clock as long as it keeps pace with elapsed boot time. Normal NTP polling intervals, loss of GPS or network access, and an unavailable clock coordinator do not revoke that calendar trust. A clock that falls behind elapsed boot time by more than two minutes, including time lost during suspend, requires revalidation. Deferred hibernation keeps its original wake-by deadline.
 
 Vehicle preparation uses `scooter:state` command `prepare-hibernate:<request-id>` and a matching `power-manager[hibernate-request-id]`. Vehicle rejection reports `hibernate-preparation-failed:<request-id>` on `scooter:power`. Preparation times out after 30 seconds. Cancellation, shutdown interruption, and PM restart invalidate outstanding preparation; cancellation also disarms the wake timer and does not unlock the vehicle.
 
@@ -137,7 +137,7 @@ Its state and socket are in that root-owned, non-group/world-writable directory.
 The lock file must not be removed while the daemon is running. A restart in the
 same boot reloads the episode, spent budget and accepted sample metadata; an
 in-flight command becomes `unknown`. Sample evidence remains boot- and
-generation-bound and expires after 30 seconds. `--run-dir` changes the runtime directory and `--refclock-dir` changes
+generation-bound; raw producer samples expire after 30 seconds. Selected NTP quality may remain usable for up to 2048 seconds subject to its error estimate. `--run-dir` changes the runtime directory and `--refclock-dir` changes
 the directory for the chrony sockets. Run `clock-coordinator --wait=10s` as a
 bounded local startup wait. It exits successfully when quality becomes available
 or when the deadline expires; absence of a clock source never blocks startup.
@@ -173,8 +173,10 @@ fields are rejected. The response contains `ok`, optional `error`, and `quality`
   generation; pre-resume tracking cannot re-establish external trust. `external` identifies a selected NTP or GPS source, not an
   unconditional trust assertion. NTP classification also checks the selected
   peer's reference ID using `chronyc ntpdata`, excluding local references.
-  Consumers must check age, residual and
-  uncertainty. Unknown/in-flight outcomes do not publish source quality.
+  PM accepts selected NTP, GPS or user time for calendar use when residual plus
+  uncertainty is at most five seconds; user time retains `external=false`.
+  NTP quality is limited to 2048 seconds; GPS and user evidence to 30 seconds.
+  Consumers must check age, residual and uncertainty. Unknown/in-flight outcomes do not publish source quality.
 - `{"op":"submit","boot_id":"...","generation":1,"source":"nrf",
   "utc_unix_ns":1700000000000000000,"receipt_boot_ns":10000000000,
   "sample_age_ns":0,"uncertainty_ns":1000000000}` submits a sample. Sources
@@ -189,17 +191,21 @@ fields are rejected. The response contains `ok`, optional `error`, and `quality`
   tokens and uncertainties over one second (three seconds for GPS) are rejected. GPS must not be a
   fallback value derived from the system clock. A successful submission means
   the datagram was delivered, not that chronyd selected the source. User and
-  nRF samples are holdover, never external confirmation.
+  nRF samples are never external confirmation. Selected user time with suitable
+  residual and uncertainty is usable for calendar scheduling and nRF seeding,
+  but is not external confirmation.
 - `{"op":"prepare"}` fences new dispatches and waits up to 3.5 seconds for an
-  in-flight command. An unresolved outcome aborts preparation and returns an
-  error; PM must not suspend on that error. The wall/BOOTTIME baseline is
-  recorded only after an in-flight attempt resolves. An interrupted preparation
+  in-flight command. A historical unknown outcome does not prevent preparation
+  or cause a blind replay; an active attempt must finish or the wait times out.
+  PM proceeds with ordinary suspend if the coordinator is unavailable, while
+  the calendar guard detects wall-clock loss against BOOTTIME. The wall/BOOTTIME
+  baseline is recorded after the active attempt resolves. An interrupted preparation
   without a baseline cannot create a resume recovery episode.
   `{"op":"abort"}` cancels a successful preparation. `{"op":"resume","boot_id":"...","generation":1}`
   completes it using the token obtained before preparation and increments the
   generation even if no clock loss was found. Producers must fetch the new token.
 
-Episodes have a 90-second admission window. A selected fresh source, residual of
+Initial, resume and late-source episodes have a 90-second admission window. An accepted explicit user sample opens a 30-second user episode. A selected fresh source, residual of
 at least one second, and uncertainty at most five seconds are required for the
 one immediate, parameterless `chronyc makestep`. A second known pre-dispatch
 start failure exhausts the attempt. A timeout or other error after process start
@@ -215,4 +221,4 @@ late network-holdover episode permits offline DBC recovery before external time
 is established; holdover is never external confirmation. A resume episode is
 opened only when CLOCK_BOOTTIME advanced over two seconds more than UTC during
 preparation/suspend. A command admitted before a deadline may complete later;
-there is no persistent chrony step permission.
+there is no persistent chrony step permission. Until external time is established, the coordinator polls every five seconds in the initial window and at most once a minute after it expires.

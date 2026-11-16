@@ -1365,47 +1365,18 @@ func (s *Service) EnterIssuingLowPower(c *librefsm.Context) error {
 		if s.cancelIneligibleLowPower(c) {
 			return nil
 		}
-		recoveryErr := recoverClockPreparation()
-		var quality clockcontrol.Quality
-		err := recoveryErr
-		if err == nil {
-			quality, err = coordinatorRequest(clockcontrol.Request{Op: "prepare"})
-		}
-		bootID, bootErr := os.ReadFile(clockBootID)
-		if err == nil && (bootErr != nil || quality.BootID == "" || quality.BootID != strings.TrimSpace(string(bootID)) || quality.Generation == 0 || !quality.Preparing) {
-			_, _ = coordinatorRequest(clockcontrol.Request{Op: "abort"})
-			err = fmt.Errorf("invalid clock preparation token")
-		}
-		if err != nil {
-			s.logger.Printf("Clock coordinator did not admit suspend: %v", err)
-			s.fsmData.LowPowerStateIssued = false
-			s.enableModem()
-			c.Send(librefsm.Event{ID: fsm.EvPowerRun, Payload: fsm.PowerCommandPayload{TargetState: fsm.TargetRun}})
-			return nil
-		}
-		// Block on logind's PrepareForSleep cycle so the return only means
-		// "the system slept and resumed". `systemctl suspend` alone returns
-		// when the job is enqueued, which used to make the FSM read a stale
-		// wakeup reason and cycle through pre-suspend while the kernel was
-		// still on its way down.
-		if err := s.systemdClient.SuspendAndWaitResume(s.ctx, suspendEnterTimeout); err != nil {
-			if _, abortErr := coordinatorRequest(clockcontrol.Request{Op: "abort"}); abortErr != nil {
-				s.logger.Printf("Clock suspend abort: %v", abortErr)
-			}
+		// Wait for logind's complete sleep cycle before handling wakeup.
+		if err := s.suspendWithClockCoordination(func() error {
+			return s.systemdClient.SuspendAndWaitResume(s.ctx, suspendEnterTimeout)
+		}); err != nil {
 			s.fsmData.LowPowerStateIssued = false
 			if s.ctx.Err() != nil {
 				return nil
 			}
 			s.logger.Printf("Suspend did not complete: %v; returning to running", err)
 			s.enableModem()
-			c.Send(librefsm.Event{
-				ID:      fsm.EvPowerRun,
-				Payload: fsm.PowerCommandPayload{TargetState: fsm.TargetRun},
-			})
+			c.Send(librefsm.Event{ID: fsm.EvPowerRun, Payload: fsm.PowerCommandPayload{TargetState: fsm.TargetRun}})
 			return nil
-		}
-		if _, err := coordinatorRequest(clockcontrol.Request{Op: "resume", BootID: quality.BootID, Generation: quality.Generation}); err != nil {
-			s.logger.Printf("Clock resume coordination: %v", err)
 		}
 		s.handleWakeupAfterSuspend(c)
 		return nil
@@ -2399,7 +2370,7 @@ func (s *Service) onScheduledHibernateDurationSetting(value string) error {
 	return nil
 }
 
-// pollForTimeSync refreshes the guard only from current external quality.
+// pollForTimeSync refreshes the guard from current validated clock quality.
 func (s *Service) pollForTimeSync(ctx context.Context) {
 	check := func() {
 		if s.scheduler == nil {
@@ -2417,8 +2388,9 @@ func (s *Service) pollForTimeSync(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		s.clockGuard.mark(now, boot)
-		s.scheduler.SetTimeSynced(true)
+		if s.clockGuard.observe(now, boot, quality) {
+			s.scheduler.SetTimeSynced(true)
+		}
 	}
 	check()
 	ticker := time.NewTicker(5 * time.Second)
@@ -2448,7 +2420,7 @@ const (
 )
 
 func calendarClockPlausible(now, build time.Time, quality clockcontrol.Quality) bool {
-	return clockPlausible(now, build) && quality.External && (quality.Source == "ntp" || quality.Source == "gps")
+	return clockPlausible(now, build) && ((quality.External && (quality.Source == "ntp" || quality.Source == "gps")) || (!quality.External && quality.Source == "user"))
 }
 
 // clockPlausible reports whether the wall clock is at least as new as floor.
@@ -2514,7 +2486,7 @@ func formatOptionalTime(t time.Time) string {
 const clockGuardSlack = 2 * time.Minute
 
 // clockGuard anchors a wall-clock reading that has been validated against an
-// external source together with the CLOCK_BOOTTIME reading at that moment.
+// usable source together with the CLOCK_BOOTTIME reading at that moment.
 //
 // CLOCK_BOOTTIME advances through suspend while CLOCK_REALTIME may not, so the
 // comparison detects a resume on which the clock went stale even though chrony
@@ -2522,10 +2494,11 @@ const clockGuardSlack = 2 * time.Minute
 // because it compares against CLOCK_MONOTONIC, which freezes alongside the wall
 // clock.
 type clockGuard struct {
-	mu      sync.Mutex
-	trusted bool
-	wall    time.Time
-	boot    time.Duration
+	mu           sync.Mutex
+	trusted      bool
+	wall         time.Time
+	boot         time.Duration
+	invalidAfter time.Duration
 }
 
 func (g *clockGuard) mark(wall time.Time, bootElapsed time.Duration) {
@@ -2533,7 +2506,26 @@ func (g *clockGuard) mark(wall time.Time, bootElapsed time.Duration) {
 	g.trusted = true
 	g.wall = wall.Round(0) // strip monotonic: the comparison must be wall-only
 	g.boot = bootElapsed
+	g.invalidAfter = 0
 	g.mu.Unlock()
+}
+
+// observe rejects NTP tracking predating detected clock loss. Producer
+// samples use BOOTTIME age, so a fresh GPS/user sample also works offline.
+func (g *clockGuard) observe(wall time.Time, boot time.Duration, q clockcontrol.Quality) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.trusted && (boot < g.boot || wall.Round(0).Add(clockGuardSlack).Before(g.wall.Add(boot-g.boot))) {
+		g.trusted = false
+		g.invalidAfter = boot
+	}
+	if !g.trusted && g.invalidAfter != 0 {
+		if q.Source == "ntp" && (boot <= g.invalidAfter || q.AgeNS >= int64(boot-g.invalidAfter)) {
+			return false
+		}
+	}
+	g.trusted, g.wall, g.boot, g.invalidAfter = true, wall.Round(0), boot, 0
+	return true
 }
 
 // valid reports whether the wall clock has kept pace with CLOCK_BOOTTIME since
@@ -2545,7 +2537,12 @@ func (g *clockGuard) valid(wall time.Time, bootElapsed time.Duration) bool {
 		return false
 	}
 	expected := g.wall.Add(bootElapsed - g.boot)
-	return !wall.Round(0).Add(clockGuardSlack).Before(expected)
+	if bootElapsed < g.boot || wall.Round(0).Add(clockGuardSlack).Before(expected) {
+		g.trusted = false
+		g.invalidAfter = bootElapsed
+		return false
+	}
+	return true
 }
 
 // bootElapsed returns time since boot including suspend (CLOCK_BOOTTIME), as
@@ -2575,7 +2572,7 @@ func (s *Service) bootElapsed() (time.Duration, error) {
 	return s.bootElapsedFn()
 }
 
-// clockValid retains calendar trust after external validation while the wall
+// clockValid retains calendar trust after validation while the wall
 // clock keeps pace with boot time. NTP poll intervals and loss of GPS or network
 // access must not expire that trust; actual time loss still requires revalidation.
 func (s *Service) clockValid() bool {

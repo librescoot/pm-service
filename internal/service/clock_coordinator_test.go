@@ -3,6 +3,8 @@ package service
 import (
 	"encoding/json"
 	"github.com/librescoot/pm-service/internal/clockcontrol"
+	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,7 +18,7 @@ func TestTrustedClockQuality(t *testing.T) {
 	if !trustedClockQuality(q, "boot") {
 		t.Fatal("valid GPS rejected")
 	}
-	for _, change := range []func(*clockcontrol.Quality){func(q *clockcontrol.Quality) { q.Source = "nrf" }, func(q *clockcontrol.Quality) { q.Source = "user" }, func(q *clockcontrol.Quality) { q.External = false }, func(q *clockcontrol.Quality) { q.Preparing = true }, func(q *clockcontrol.Quality) { q.Generation = 0 }, func(q *clockcontrol.Quality) { q.AgeNS = int64(2049 * time.Second) }, func(q *clockcontrol.Quality) { q.ResidualSeconds = 6 }, func(q *clockcontrol.Quality) { q.Outcome = "unknown" }} {
+	for _, change := range []func(*clockcontrol.Quality){func(q *clockcontrol.Quality) { q.Source = "nrf" }, func(q *clockcontrol.Quality) { q.External = false }, func(q *clockcontrol.Quality) { q.Preparing = true }, func(q *clockcontrol.Quality) { q.Generation = 0 }, func(q *clockcontrol.Quality) { q.AgeNS = int64(31 * time.Second) }, func(q *clockcontrol.Quality) { q.ResidualSeconds = 6 }, func(q *clockcontrol.Quality) { q.Outcome = "unknown" }} {
 		x := q
 		change(&x)
 		if trustedClockQuality(x, "boot") {
@@ -123,5 +125,150 @@ func TestFutureSavedFallbackDoesNotOverrideExternalClock(t *testing.T) {
 	q.Source = "nrf"
 	if calendarClockPlausible(corrected, build, q) {
 		t.Fatal("holdover accepted as external")
+	}
+}
+
+func TestTrustedClockQualitySourcesAndAge(t *testing.T) {
+	for _, tc := range []struct {
+		source                string
+		external              bool
+		age                   time.Duration
+		residual, uncertainty float64
+		outcome               string
+		want                  bool
+	}{
+		{"ntp", true, 31 * time.Second, .01, .01, "completed", true},
+		{"ntp", true, 2048 * time.Second, .01, .01, "completed", true},
+		{"ntp", true, 2048*time.Second + time.Nanosecond, .01, .01, "completed", false},
+		{"ntp", true, time.Second, 4, 1.1, "completed", false},
+		{"gps", true, 31 * time.Second, 0, 1, "completed", false},
+		{"user", false, time.Second, .1, 1, "completed", true},
+		{"user", false, 30 * time.Second, 0, 1, "available", true},
+		{"user", false, 31 * time.Second, 0, 1, "completed", false},
+		{"user", false, time.Second, 5, 1, "completed", false},
+		{"user", false, time.Second, 0, 1, "unknown", false},
+		{"user", true, time.Second, 0, 1, "completed", false},
+	} {
+		q := clockcontrol.Quality{BootID: "boot", Generation: 1, Source: tc.source, External: tc.external, AgeNS: int64(tc.age), ResidualSeconds: tc.residual, UncertaintySeconds: tc.uncertainty, Outcome: tc.outcome}
+		if got := trustedClockQuality(q, "boot"); got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+
+func TestSuspendContinuesWhenClockCoordinatorUnavailable(t *testing.T) {
+	old := clockSocket
+	clockSocket = filepath.Join(t.TempDir(), "missing")
+	defer func() { clockSocket = old }()
+	s := &Service{logger: log.New(io.Discard, "", 0)}
+	called := false
+	if err := s.suspendWithClockCoordination(func() error { called = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("missing coordinator blocked suspend")
+	}
+}
+
+func TestCalendarGuardRetainsOfflineTrustAndDetectsLoss(t *testing.T) {
+	var g clockGuard
+	wall := time.Unix(1800000000, 0)
+	if g.valid(wall, time.Minute) {
+		t.Fatal("uninitialized clock trusted")
+	}
+	g.mark(wall, time.Minute)
+	if !g.valid(wall.Add(24*time.Hour), 24*time.Hour+time.Minute) {
+		t.Fatal("offline clock lost trust")
+	}
+	if g.valid(wall, 24*time.Hour+time.Minute) {
+		t.Fatal("lost clock still trusted")
+	}
+}
+
+func TestCalendarGuardRejectsNTPFromBeforeDetectedClockLoss(t *testing.T) {
+	var g clockGuard
+	wall := time.Unix(1800000000, 0)
+	g.mark(wall, time.Minute)
+	lostBoot := time.Minute + 10*time.Minute
+	old := clockcontrol.Quality{Source: "ntp", External: true, AgeNS: int64(time.Second)}
+	if g.observe(wall, lostBoot, old) {
+		t.Fatal("pre-loss NTP revalidated clock")
+	}
+	if g.valid(wall, lostBoot) {
+		t.Fatal("lost clock remains valid")
+	}
+	old.AgeNS = int64(6 * time.Second)
+	if g.observe(wall.Add(5*time.Second), lostBoot+5*time.Second, old) {
+		t.Fatal("old NTP revalidated clock")
+	}
+	old.AgeNS = int64(time.Second)
+	if !g.observe(wall.Add(10*time.Second), lostBoot+10*time.Second, old) {
+		t.Fatal("post-loss NTP rejected")
+	}
+}
+func TestCalendarGuardAcceptsFreshUserAfterDetectedClockLoss(t *testing.T) {
+	var g clockGuard
+	wall := time.Unix(1800000000, 0)
+	g.mark(wall, time.Minute)
+	user := clockcontrol.Quality{Source: "user", AgeNS: int64(time.Second)}
+	if !g.observe(wall, 11*time.Minute, user) {
+		t.Fatal("fresh user time rejected")
+	}
+}
+
+func TestCalendarPlausibleAcceptsUserWithoutExternalFlag(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	if !calendarClockPlausible(now, now.Add(-time.Hour), clockcontrol.Quality{Source: "user"}) {
+		t.Fatal("user time rejected")
+	}
+	if calendarClockPlausible(now, now.Add(time.Hour), clockcontrol.Quality{Source: "user"}) {
+		t.Fatal("clock before build floor accepted")
+	}
+	if calendarClockPlausible(now, now.Add(-time.Hour), clockcontrol.Quality{Source: "user", External: true}) {
+		t.Fatal("mislabelled user time accepted")
+	}
+}
+
+func TestSuspendRecoversLostPrepareReply(t *testing.T) {
+	dir := t.TempDir()
+	oldSocket, oldBoot := clockSocket, clockBootID
+	clockSocket, clockBootID = filepath.Join(dir, "socket"), filepath.Join(dir, "boot")
+	defer func() { clockSocket, clockBootID = oldSocket, oldBoot }()
+	if err := os.WriteFile(clockBootID, []byte("boot\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", clockSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan clockcontrol.Request, 4)
+	go func() {
+		for i := 0; i < 4; i++ {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req clockcontrol.Request
+			_ = json.NewDecoder(conn).Decode(&req)
+			got <- req
+			if i != 1 {
+				_ = json.NewEncoder(conn).Encode(clockcontrol.Response{OK: true, Quality: clockcontrol.Quality{BootID: "boot", Generation: 1, Preparing: i == 2, Source: "unknown", Outcome: "available"}})
+			}
+			conn.Close()
+		}
+	}()
+	s := &Service{logger: log.New(io.Discard, "", 0)}
+	called := false
+	if err := s.suspendWithClockCoordination(func() error { called = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("suspend blocked by lost reply")
+	}
+	for _, want := range []string{"status", "prepare", "status", "resume"} {
+		if req := <-got; req.Op != want {
+			t.Fatalf("got %s, want %s", req.Op, want)
+		}
 	}
 }

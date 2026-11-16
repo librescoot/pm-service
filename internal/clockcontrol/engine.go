@@ -286,6 +286,7 @@ func (e *Engine) Submit(r Request) error {
 	e.samples[r.Source] = sample{r.ReceiptBootNS, r.SampleAgeNS, r.UncertaintyNS}
 	e.state.Samples[r.Source] = persistedSample{r.ReceiptBootNS, r.SampleAgeNS, r.UncertaintyNS}
 	if r.Source == SourceUser {
+		e.quality = Quality{Source: "unknown"}
 		e.state.Episode = "user"
 		e.state.Deadline = int64(bt + sampleMaxAge)
 		e.state.Outcome = "available"
