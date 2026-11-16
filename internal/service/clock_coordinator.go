@@ -61,7 +61,11 @@ func coordinatorRequest(req clockcontrol.Request) (clockcontrol.Quality, error) 
 			return resp.Quality, err
 		}
 		elapsed := finished.Nano() - started.Nano()
-		if elapsed < 0 || elapsed > int64(30*time.Second) || resp.Quality.AgeNS < 0 || resp.Quality.AgeNS > int64(30*time.Second)-elapsed {
+		maxAge := int64(30 * time.Second)
+		if resp.Quality.Source == "ntp" {
+			maxAge = int64(2048 * time.Second)
+		}
+		if elapsed < 0 || elapsed > int64(30*time.Second) || resp.Quality.AgeNS < 0 || resp.Quality.AgeNS > maxAge-elapsed {
 			return resp.Quality, fmt.Errorf("stale coordinator response")
 		}
 		resp.Quality.AgeNS += elapsed
@@ -72,7 +76,7 @@ func coordinatorRequest(req clockcontrol.Request) (clockcontrol.Quality, error) 
 	return resp.Quality, nil
 }
 func trustedClockQuality(q clockcontrol.Quality, boot string) bool {
-	return boot != "" && q.BootID == boot && q.Generation != 0 && !q.Preparing && q.External && (q.Source == "gps" || q.Source == "ntp") && q.AgeNS >= 0 && q.AgeNS <= int64(30*time.Second) && q.Outcome != "" && q.Outcome != "unknown" && q.Outcome != "in-flight" && !math.IsNaN(q.ResidualSeconds) && !math.IsInf(q.ResidualSeconds, 0) && !math.IsNaN(q.UncertaintySeconds) && !math.IsInf(q.UncertaintySeconds, 0) && q.UncertaintySeconds >= 0 && math.Abs(q.ResidualSeconds)+q.UncertaintySeconds <= 5
+	return boot != "" && q.BootID == boot && q.Generation != 0 && !q.Preparing && q.External && (q.Source == "gps" || q.Source == "ntp") && q.AgeNS >= 0 && (q.Source == "ntp" && q.AgeNS <= int64(2048*time.Second) || q.Source == "gps" && q.AgeNS <= int64(30*time.Second)) && q.Outcome != "" && q.Outcome != "unknown" && q.Outcome != "in-flight" && !math.IsNaN(q.ResidualSeconds) && !math.IsInf(q.ResidualSeconds, 0) && !math.IsNaN(q.UncertaintySeconds) && !math.IsInf(q.UncertaintySeconds, 0) && q.UncertaintySeconds >= 0 && math.Abs(q.ResidualSeconds)+q.UncertaintySeconds <= 5
 }
 func currentClockQuality() (clockcontrol.Quality, error) {
 	q, err := coordinatorRequest(clockcontrol.Request{Op: "status"})

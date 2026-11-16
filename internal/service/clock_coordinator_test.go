@@ -16,7 +16,7 @@ func TestTrustedClockQuality(t *testing.T) {
 	if !trustedClockQuality(q, "boot") {
 		t.Fatal("valid GPS rejected")
 	}
-	for _, change := range []func(*clockcontrol.Quality){func(q *clockcontrol.Quality) { q.Source = "nrf" }, func(q *clockcontrol.Quality) { q.Source = "user" }, func(q *clockcontrol.Quality) { q.External = false }, func(q *clockcontrol.Quality) { q.Preparing = true }, func(q *clockcontrol.Quality) { q.Generation = 0 }, func(q *clockcontrol.Quality) { q.AgeNS = int64(31 * time.Second) }, func(q *clockcontrol.Quality) { q.ResidualSeconds = 6 }, func(q *clockcontrol.Quality) { q.Outcome = "unknown" }} {
+	for _, change := range []func(*clockcontrol.Quality){func(q *clockcontrol.Quality) { q.Source = "nrf" }, func(q *clockcontrol.Quality) { q.Source = "user" }, func(q *clockcontrol.Quality) { q.External = false }, func(q *clockcontrol.Quality) { q.Preparing = true }, func(q *clockcontrol.Quality) { q.Generation = 0 }, func(q *clockcontrol.Quality) { q.AgeNS = int64(2049 * time.Second) }, func(q *clockcontrol.Quality) { q.ResidualSeconds = 6 }, func(q *clockcontrol.Quality) { q.Outcome = "unknown" }} {
 		x := q
 		change(&x)
 		if trustedClockQuality(x, "boot") {

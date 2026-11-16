@@ -14,6 +14,9 @@ import (
 
 const episodeWindow = 90 * time.Second
 const sampleMaxAge = 30 * time.Second
+
+// Two maximum default NTP poll intervals bound loss of a selected source.
+const ntpMaxAge = 2048 * time.Second
 const commandTimeout = 3 * time.Second
 const recoveryPollInterval = 5 * time.Second
 const lateRecoveryPollInterval = time.Minute
@@ -150,7 +153,11 @@ func (e *Engine) statusLocked() Quality {
 		q = Quality{Source: "unknown"}
 	} else if q.Source != "" && q.Source != "unknown" {
 		q.AgeNS += int64(bt - e.qualityBoot)
-		if q.AgeNS > int64(sampleMaxAge) {
+		maxAge := sampleMaxAge
+		if q.Source == "ntp" {
+			maxAge = ntpMaxAge
+		}
+		if q.AgeNS > int64(maxAge) {
 			q.Source = "unknown"
 			q.External = false
 		}
@@ -164,7 +171,7 @@ func (e *Engine) statusLocked() Quality {
 	q.NRFEligible = err == nil && bt >= e.qualityBoot && !e.state.Preparing && !e.state.ExternalEstablished &&
 		(e.state.Episode == "initial" || e.state.Episode == "resume") &&
 		e.state.Outcome == "available" && int64(bt) < e.state.Deadline &&
-		!(q.External && q.AgeNS <= int64(sampleMaxAge) && math.Abs(q.ResidualSeconds)+q.UncertaintySeconds <= 5)
+		!(q.External && (q.Source == "ntp" && q.AgeNS <= int64(ntpMaxAge) || q.Source != "ntp" && q.AgeNS <= int64(sampleMaxAge)) && math.Abs(q.ResidualSeconds)+q.UncertaintySeconds <= 5)
 	return q
 }
 func (e *Engine) Status() Quality { e.mu.Lock(); defer e.mu.Unlock(); return e.statusLocked() }
@@ -204,7 +211,7 @@ func (e *Engine) Submit(r Request) error {
 				}
 			}
 		}
-		if external && e.externalObservationFresh(observed, bt) && observed.Age <= sampleMaxAge && math.Abs(observed.Residual)+observed.Uncertainty <= 5 {
+		if external && e.externalObservationFresh(observed, bt) && (observed.Source == "ntp" && observed.Age <= ntpMaxAge || observed.Source != "ntp" && observed.Age <= sampleMaxAge) && math.Abs(observed.Residual)+observed.Uncertainty <= 5 {
 			e.state.ExternalEstablished = true
 			e.state.ExternalAfterBoot = 0
 			if err = e.save(); err != nil {
@@ -252,7 +259,7 @@ func (e *Engine) Submit(r Request) error {
 	if r.Source == SourceNRF && offset <= 0 {
 		return errors.New("nrf sample would not advance clock")
 	}
-	if r.Source == SourceGPS && q.Source == "ntp" && q.External && q.AgeNS >= 0 && q.AgeNS <= int64(sampleMaxAge) && q.UncertaintySeconds >= 0 && math.Abs(q.ResidualSeconds)+q.UncertaintySeconds <= 5 && math.Abs(offset) > math.Abs(q.ResidualSeconds)+q.UncertaintySeconds+float64(r.UncertaintyNS)/float64(time.Second) {
+	if r.Source == SourceGPS && q.Source == "ntp" && q.External && q.AgeNS >= 0 && q.AgeNS <= int64(ntpMaxAge) && q.UncertaintySeconds >= 0 && math.Abs(q.ResidualSeconds)+q.UncertaintySeconds <= 5 && math.Abs(offset) > math.Abs(q.ResidualSeconds)+q.UncertaintySeconds+float64(r.UncertaintyNS)/float64(time.Second) {
 		return errors.New("GPS sample disagrees with trusted NTP")
 	}
 	if math.Abs(offset) > float64(100*365*24*time.Hour/time.Second) {
@@ -366,7 +373,7 @@ func (e *Engine) refresh(ctx context.Context) {
 		e.quality = Quality{Source: "unknown"}
 		return
 	}
-	if t.External && t.Age <= sampleMaxAge && math.Abs(t.Residual)+t.Uncertainty <= 5 && !e.state.ExternalEstablished {
+	if t.External && (t.Source == "ntp" && t.Age <= ntpMaxAge || t.Source != "ntp" && t.Age <= sampleMaxAge) && math.Abs(t.Residual)+t.Uncertainty <= 5 && !e.state.ExternalEstablished {
 		e.state.ExternalEstablished = true
 		e.state.ExternalAfterBoot = 0
 		if e.save() != nil {

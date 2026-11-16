@@ -1266,3 +1266,16 @@ func TestUnknownOfflineStepAllowsSuspendAcrossRestartAndReconciles(t *testing.T)
 		t.Fatal("replayed unknown step")
 	}
 }
+
+func TestHealthyNTPQualitySurvivesNormalPollInterval(t *testing.T) {
+	e, clock, ch, _, _ := newTestEngine(t)
+	ch.t = Tracking{Source: "ntp", External: true, Age: 31 * time.Second, Residual: .001, Uncertainty: .01, Valid: true}
+	e.RefreshIfStale(context.Background(), 0)
+	if q := e.Status(); q.Source != "ntp" || !q.External {
+		t.Fatal(q)
+	}
+	clock.advance(ntpMaxAge, ntpMaxAge)
+	if q := e.Status(); q.Source != "unknown" || q.External {
+		t.Fatal(q)
+	}
+}
