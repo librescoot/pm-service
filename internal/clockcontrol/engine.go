@@ -16,6 +16,7 @@ const episodeWindow = 90 * time.Second
 const sampleMaxAge = 30 * time.Second
 const commandTimeout = 3 * time.Second
 const recoveryPollInterval = 5 * time.Second
+const lateRecoveryPollInterval = time.Minute
 
 type state struct {
 	BootID               string                     `json:"boot_id"`
@@ -490,7 +491,15 @@ func (e *Engine) run(ctx context.Context, interval time.Duration) {
 			return
 		case <-ticker.C:
 			if e.recoveryRefreshNeeded() {
-				e.RefreshIfStale(ctx, 0)
+				e.mu.Lock()
+				_, bt, err := e.clock.Now()
+				late := err == nil && int64(bt) >= e.state.Deadline
+				e.mu.Unlock()
+				maxAge := time.Duration(0)
+				if late {
+					maxAge = lateRecoveryPollInterval
+				}
+				e.RefreshIfStale(ctx, maxAge)
 			}
 		}
 	}
@@ -508,8 +517,7 @@ func (e *Engine) recoveryRefreshNeeded() bool {
 	if e.state.ExternalEstablished {
 		return false
 	}
-	_, bt, err := e.clock.Now()
-	return err == nil && int64(bt) < e.state.Deadline
+	return true
 }
 
 // RefreshIfStale re-reads chrony's tracking state unless it was read less than

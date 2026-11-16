@@ -1168,10 +1168,41 @@ func TestRunStopsPollingAfterExternalTimeIsEstablished(t *testing.T) {
 	}
 }
 
-func TestRunStopsPollingAfterRecoveryWindow(t *testing.T) {
+func TestRunRecoversSourceAfterRecoveryWindow(t *testing.T) {
 	engine, clock, _, _, _ := newTestEngine(t)
 	counter := &countingChrony{}
 	counter.t = Tracking{Source: "unknown"}
+	counter.done = make(chan error, 1)
+	engine.chrony = counter
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { engine.run(ctx, 10*time.Millisecond); close(done) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		counter.mu.Lock()
+		calls := counter.calls
+		counter.mu.Unlock()
+		if calls > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	clock.advance(episodeWindow+time.Second, episodeWindow+time.Second)
+	counter.mu.Lock()
+	counter.t = Tracking{Source: "ntp", External: true, Age: time.Second, Residual: 21600, Uncertainty: .1, Valid: true}
+	counter.mu.Unlock()
+	waitOutcome(t, engine, "in-flight")
+	counter.done <- nil
+	waitOutcome(t, engine, "completed")
+	if counter.count() != 1 {
+		t.Fatalf("steps: %d", counter.count())
+	}
+}
+
+func TestRunThrottlesPollingAfterRecoveryWindow(t *testing.T) {
+	engine, clock, _, _, _ := newTestEngine(t)
+	counter := &countingChrony{}
 	engine.chrony = counter
 	clock.advance(episodeWindow+time.Second, episodeWindow+time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1184,6 +1215,6 @@ func TestRunStopsPollingAfterRecoveryWindow(t *testing.T) {
 	calls := counter.calls
 	counter.mu.Unlock()
 	if calls != 1 {
-		t.Fatalf("Run queried chrony %d times after the recovery window, want only the initial sample", calls)
+		t.Fatalf("got %d queries, want 1", calls)
 	}
 }
