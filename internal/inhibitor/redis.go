@@ -69,32 +69,26 @@ func (m *Manager) syncRedisInhibitors(client *redis_ipc.Client, logger *log.Logg
 			remaining = append(remaining, inh)
 			continue
 		}
-		if _, ok := wantIDs[inh.redisID]; ok {
-			remaining = append(remaining, inh)
-			delete(wantIDs, inh.redisID)
-		} else {
+		data, ok := wantIDs[inh.redisID]
+		if !ok {
 			logger.Printf("Redis inhibitor removed: %s (%s)", inh.redisID, inh.Why)
 			changed = true
+			continue
 		}
+		delete(wantIDs, inh.redisID)
+		// Owners rewrite their entry in place to change its reason or type.
+		// Replace rather than mutate: callers read inhibitors outside the lock.
+		if updated := redisInhibitor(inh.redisID, data); *updated != *inh {
+			logger.Printf("Redis inhibitor updated: %s (%s) by %s: %s", inh.redisID, data.Type, data.Who, data.Why)
+			inh = updated
+			changed = true
+		}
+		remaining = append(remaining, inh)
 	}
 	m.manualInhibitors = remaining
 
 	for id, data := range wantIDs {
-		inhibType := TypeBlock
-		switch data.Type {
-		case "delay":
-			inhibType = TypeDelay
-		case "suspend-only":
-			inhibType = TypeSuspendOnly
-		}
-		inh := &Inhibitor{
-			Who:     data.Who,
-			What:    data.What,
-			Why:     data.Why,
-			Type:    inhibType,
-			redisID: id,
-		}
-		m.manualInhibitors = append(m.manualInhibitors, inh)
+		m.manualInhibitors = append(m.manualInhibitors, redisInhibitor(id, data))
 		logger.Printf("Redis inhibitor added: %s (%s) by %s — %s", id, data.Type, data.Who, data.Why)
 		changed = true
 	}
@@ -103,5 +97,24 @@ func (m *Manager) syncRedisInhibitors(client *redis_ipc.Client, logger *log.Logg
 
 	if changed && m.onChange != nil {
 		m.onChange()
+	}
+}
+
+func redisInhibitor(id string, data redisInhibitData) *Inhibitor {
+	inhibType := TypeBlock
+	switch data.Type {
+	case "delay":
+		inhibType = TypeDelay
+	case "suspend-only":
+		inhibType = TypeSuspendOnly
+	case "block-except-last-ditch":
+		inhibType = TypeBlockExceptLastDitch
+	}
+	return &Inhibitor{
+		Who:     data.Who,
+		What:    data.What,
+		Why:     data.Why,
+		Type:    inhibType,
+		redisID: id,
 	}
 }

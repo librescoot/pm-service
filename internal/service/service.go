@@ -1222,7 +1222,7 @@ func (s *Service) EnterWaitingInhibitors(c *librefsm.Context) error {
 	target := s.fsmData.TargetPowerState
 
 	// Check if we can proceed immediately
-	if !s.inhibitorManager.HasBlockingInhibitors(target) {
+	if !s.hasBlockingInhibitors(target) {
 		c.Send(librefsm.Event{ID: fsm.EvInhibitorsChanged})
 	} else if s.hasOnlyModemBlockingInhibitors(target) {
 		s.disableModem()
@@ -1284,7 +1284,7 @@ func (s *Service) EnterIssuingLowPower(c *librefsm.Context) error {
 	}
 
 	// Close the race between the initial inhibitor gate and the systemd call.
-	if s.inhibitorManager.HasBlockingInhibitors(s.fsmData.TargetPowerState) {
+	if s.hasBlockingInhibitors(s.fsmData.TargetPowerState) {
 		s.logger.Printf("Blocking inhibitor appeared before issuing %s; returning to inhibitor wait", target)
 		c.Send(librefsm.Event{ID: fsm.EvLateBlockingInhibitor})
 		return nil
@@ -1586,7 +1586,7 @@ func (s *Service) CanEnterLowPowerState(c *librefsm.Context) bool {
 
 func (s *Service) HasNoBlockingInhibitors(c *librefsm.Context) bool {
 	target := s.fsmData.TargetPowerState
-	return !s.inhibitorManager.HasBlockingInhibitors(target)
+	return !s.hasBlockingInhibitors(target)
 }
 
 func (s *Service) HasOnlyModemInhibitors(c *librefsm.Context) bool {
@@ -1600,7 +1600,7 @@ func (s *Service) HasOnlyModemInhibitors(c *librefsm.Context) bool {
 // block inhibitor (e.g. an OTA install) is NOT bypassed and keeps waiting.
 func (s *Service) CanProceedPastModemWait(c *librefsm.Context) bool {
 	target := s.fsmData.TargetPowerState
-	return !s.inhibitorManager.HasBlockingInhibitors(target) || s.hasOnlyModemBlockingInhibitors(target)
+	return !s.hasBlockingInhibitors(target) || s.hasOnlyModemBlockingInhibitors(target)
 }
 
 func (s *Service) IsVehicleNotInStandby(c *librefsm.Context) bool {
@@ -2016,24 +2016,24 @@ func (s *Service) mapPowerStateToRedis(state string) string {
 
 // Helper methods
 
+// hasBlockingInhibitors evaluates inhibitors for the current FSM transition,
+// whose last-ditch provenance decides whether yielding holds still apply.
+func (s *Service) hasBlockingInhibitors(targetPowerState string) bool {
+	return s.inhibitorManager.HasBlockingInhibitors(targetPowerState, s.fsmData.AutomaticLastDitch)
+}
+
 func (s *Service) hasOnlyModemBlockingInhibitors(targetPowerState string) bool {
-	inhibitors := s.inhibitorManager.GetInhibitors()
-
-	isHibernatePath := inhibitor.IsHibernatePath(targetPowerState)
-
 	hasModemInhibitor := false
 	hasOtherInhibitors := false
 
-	for _, inh := range inhibitors {
-		if inh.Type == inhibitor.TypeSuspendOnly && isHibernatePath {
+	for _, inh := range s.inhibitorManager.GetInhibitors() {
+		if !inh.Blocks(targetPowerState, s.fsmData.AutomaticLastDitch) {
 			continue
 		}
-		if inh.Type == inhibitor.TypeBlock || inh.Type == inhibitor.TypeSuspendOnly {
-			if inh.Who == "librescoot-modem" {
-				hasModemInhibitor = true
-			} else {
-				hasOtherInhibitors = true
-			}
+		if inh.Who == "librescoot-modem" {
+			hasModemInhibitor = true
+		} else {
+			hasOtherInhibitors = true
 		}
 	}
 

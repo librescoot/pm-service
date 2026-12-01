@@ -73,7 +73,7 @@ func TestReadinessAllowsImmediateInhibitorAcquisition(t *testing.T) {
 		t.Fatalf("ready service cannot acknowledge inhibitor: %v", err)
 	}
 	for _, target := range []string{"suspend", "hibernate", "reboot"} {
-		if !svc.inhibitorManager.HasBlockingInhibitors(target) {
+		if !svc.inhibitorManager.HasBlockingInhibitors(target, false) {
 			t.Errorf("acknowledged inhibitor does not block %s", target)
 		}
 	}

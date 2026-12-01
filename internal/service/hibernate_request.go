@@ -45,7 +45,7 @@ func (s *Service) explicitHibernateState(target string) (string, error) {
 	}
 	// Vehicle preparation can interrupt dashboard work. Real block inhibitors
 	// must be respected before that preparation, not just before MDB poweroff.
-	if state == "parked" && s.inhibitorManager.HasBlockingInhibitors(target) && !s.hasOnlyModemBlockingInhibitors(target) {
+	if state == "parked" && s.inhibitorManager.HasBlockingInhibitors(target, false) && !s.hasOnlyModemBlockingInhibitors(target) {
 		return "", fmt.Errorf("vehicle preparation blocked by power inhibitor")
 	}
 	return state, nil

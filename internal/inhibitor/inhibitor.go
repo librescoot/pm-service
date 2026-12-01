@@ -16,6 +16,9 @@ const (
 	TypeBlock       InhibitorType = "block"
 	TypeDelay       InhibitorType = "delay"
 	TypeSuspendOnly InhibitorType = "suspend-only" // Blocks suspend but not hibernate/poweroff/reboot
+	// Blocks like TypeBlock, but yields to automatic last-ditch hibernation,
+	// which exists to protect the auxiliary battery from deep discharge.
+	TypeBlockExceptLastDitch InhibitorType = "block-except-last-ditch"
 )
 
 type Inhibitor struct {
@@ -192,25 +195,30 @@ func IsHibernatePath(target string) bool {
 	return false
 }
 
-func (m *Manager) HasBlockingInhibitors(targetPowerState string) bool {
+// Blocks reports whether the inhibitor holds back a transition to target.
+func (inh *Inhibitor) Blocks(target string, automaticLastDitch bool) bool {
+	switch inh.Type {
+	case TypeBlock:
+		return true
+	case TypeSuspendOnly:
+		return !IsHibernatePath(target)
+	case TypeBlockExceptLastDitch:
+		return !automaticLastDitch
+	}
+	return false
+}
+
+func (m *Manager) HasBlockingInhibitors(targetPowerState string, automaticLastDitch bool) bool {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
-	isHibernatePath := IsHibernatePath(targetPowerState)
-
 	for _, inh := range m.inhibitors {
-		if inh.Type == TypeSuspendOnly && isHibernatePath {
-			continue
-		}
-		if inh.Type == TypeBlock || inh.Type == TypeSuspendOnly {
+		if inh.Blocks(targetPowerState, automaticLastDitch) {
 			return true
 		}
 	}
 	for _, inh := range m.manualInhibitors {
-		if inh.Type == TypeSuspendOnly && isHibernatePath {
-			continue
-		}
-		if inh.Type == TypeBlock || inh.Type == TypeSuspendOnly {
+		if inh.Blocks(targetPowerState, automaticLastDitch) {
 			return true
 		}
 	}
