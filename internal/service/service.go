@@ -80,13 +80,19 @@ const (
 	rtcWakeupIRQ = "45"
 )
 
+type powerController interface {
+	IssueCommand(command string) error
+	SuspendAndWaitResume(ctx context.Context, enterTimeout time.Duration) error
+	Close() error
+}
+
 type Service struct {
 	config             *config.Config
 	logger             *log.Logger
 	redis              *redis_ipc.Client
 	inhibitorManager   *inhibitor.Manager
 	hibernationTimer   *hibernation.Timer
-	systemdClient      *systemd.Client
+	systemdClient      powerController
 	delayInhibitor     *inhibitor.Inhibitor
 	delayInhibitorMu   sync.Mutex
 	cancelDelayRemoval context.CancelFunc
@@ -1083,6 +1089,30 @@ func (s *Service) liveVehicleInStandby() bool {
 	return state == "stand-by"
 }
 
+// vehicleStateAllowsLowPower is the vehicle-state rule of CanEnterLowPowerState.
+func vehicleStateAllowsLowPower(target, vehicleState string) bool {
+	if target == fsm.TargetReboot {
+		return vehicleState == "stand-by" || vehicleState == "shutting-down"
+	}
+	return vehicleState == "stand-by"
+}
+
+// liveVehicleAllowsLowPower gates irreversible poweroff and reboot on the live
+// vehicle state. Unlike the suspend gate it fails closed on a read error: the
+// cached state is stale in exactly the window this check exists for.
+func (s *Service) liveVehicleAllowsLowPower(target string) bool {
+	state, err := s.redis.HGet("vehicle", "state")
+	if err != nil {
+		s.logger.Printf("Could not read live vehicle state before %s: %v", target, err)
+		return false
+	}
+	if !vehicleStateAllowsLowPower(target, state) {
+		s.logger.Printf("Live vehicle state %q does not permit %s", state, target)
+		return false
+	}
+	return true
+}
+
 // liveBatteryActive reads both main-battery slots' state straight from Redis
 // rather than trusting fsmData.BatteryState. fsmData is maintained purely from
 // battery:0/battery:1 pub/sub notifications, which are dropped while we are
@@ -1388,6 +1418,19 @@ func (s *Service) EnterIssuingLowPower(c *librefsm.Context) error {
 		return nil
 	}
 
+	// The wake-timer ACK wait and the checks above ran on the FSM goroutine,
+	// so a rider unlocking meanwhile is still a queued, unprocessed event.
+	if !s.liveVehicleAllowsLowPower(s.fsmData.TargetPowerState) {
+		s.logger.Printf("Aborting %s before it is issued", target)
+		s.fsmData.LowPowerStateIssued = false
+		s.clearHibernateRequest("cancelled", "vehicle left stand-by")
+		c.Send(librefsm.Event{
+			ID:      fsm.EvPowerRun,
+			Payload: fsm.PowerCommandPayload{TargetState: fsm.TargetRun},
+		})
+		return nil
+	}
+
 	if err := s.systemdClient.IssueCommand(target); err != nil {
 		s.fsmData.LowPowerStateIssued = false
 		return fmt.Errorf("failed to issue %s command: %v", target, err)
@@ -1539,20 +1582,14 @@ func (s *Service) CanEnterLowPowerState(c *librefsm.Context) bool {
 		return false
 	}
 
-	// Reboot is also allowed during an in-progress shutdown so a reboot command
-	// can supersede an ongoing poweroff sequence (librescoot-specific).
-	if targetState == fsm.TargetReboot {
-		if vehicleState != "stand-by" && vehicleState != "shutting-down" {
-			s.logger.Printf("Cannot enter reboot state: vehicle state is %s", vehicleState)
-			return false
-		}
-		return true
-	}
-
-	// Only stand-by is a valid LPM entry state.
-	if vehicleState != "stand-by" {
-		s.logger.Printf("Cannot enter low power state: vehicle state is %s", vehicleState)
+	// Only stand-by is a valid LPM entry state. Reboot is also allowed during an
+	// in-progress shutdown so it can supersede an ongoing poweroff sequence.
+	if !vehicleStateAllowsLowPower(targetState, vehicleState) {
+		s.logger.Printf("Cannot enter %s state: vehicle state is %s", targetState, vehicleState)
 		return false
+	}
+	if targetState == fsm.TargetReboot {
+		return true
 	}
 
 	if targetState == fsm.TargetSuspend {
