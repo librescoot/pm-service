@@ -13,7 +13,7 @@ func TestAcquireLockProcessOwnership(t *testing.T) {
 		if err != nil {
 			os.Exit(3)
 		}
-		lock.Close()
+		_ = lock.Close()
 		return
 	}
 	path := filepath.Join(t.TempDir(), "coordinator.lock")
@@ -46,7 +46,7 @@ func TestAcquireLockRejectsSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	if lock, err := AcquireLock(path); err == nil {
-		lock.Close()
+		_ = lock.Close()
 		t.Fatal("accepted symlink")
 	}
 }

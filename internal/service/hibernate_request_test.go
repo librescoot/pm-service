@@ -26,13 +26,13 @@ func hibernateRequestService(t *testing.T, state string) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { client.Close() })
+	t.Cleanup(func() { _ = client.Close() })
 	logger := log.New(io.Discard, "", 0)
 	manager, err := inhibitor.NewManager(logger, filepath.Join(t.TempDir(), "inhibitor.sock"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { manager.Close() })
+	t.Cleanup(func() { _ = manager.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	s := &Service{
@@ -54,7 +54,7 @@ func hibernateRequestService(t *testing.T, state string) *Service {
 	if err := s.machine.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.machine.Stop(); s.stopHibernatePreparationTimer() })
+	t.Cleanup(func() { _ = s.machine.Stop(); s.stopHibernatePreparationTimer() })
 	return s
 }
 
@@ -149,7 +149,7 @@ func TestHibernatePreparationCancellationAndFailure(t *testing.T) {
 			case "failed":
 				requestHibernate(t, s, "hibernate-preparation-failed:"+id)
 			case "timeout":
-				s.machine.SendSync(librefsm.Event{ID: fsm.EvHibernatePreparationFailed, Payload: fsm.HibernatePreparationResult{RequestID: id, Error: "vehicle preparation timed out"}})
+				_ = s.machine.SendSync(librefsm.Event{ID: fsm.EvHibernatePreparationFailed, Payload: fsm.HibernatePreparationResult{RequestID: id, Error: "vehicle preparation timed out"}})
 			}
 			if s.fsmData.HibernateRequestID != "" || s.fsmData.HibernateForWakeSeconds != 0 || s.hibernatePreparationTimer != nil {
 				t.Fatal("preparation intent survived cancellation/failure")
@@ -211,7 +211,7 @@ func TestAutomaticHibernateDoesNotPrepareVehicle(t *testing.T) {
 	for _, event := range []librefsm.EventID{fsm.EvPowerHibernate, fsm.EvPowerHibernateFor, fsm.EvHibernationTimerExpired} {
 		t.Run(string(event), func(t *testing.T) {
 			s := hibernateRequestService(t, "parked")
-			s.machine.SendSync(librefsm.Event{ID: event, Payload: fsm.PowerCommandPayload{TargetState: fsm.TargetHibernateFor, WakeSeconds: 3600}})
+			_ = s.machine.SendSync(librefsm.Event{ID: event, Payload: fsm.PowerCommandPayload{TargetState: fsm.TargetHibernateFor, WakeSeconds: 3600}})
 			if s.fsmData.HibernateRequestID != "" || s.machine.CurrentState() != fsm.StateRunning {
 				t.Fatal("automatic request initiated locking")
 			}
@@ -228,9 +228,9 @@ func TestTimedHibernateAckFailureRemainsAwake(t *testing.T) {
 			s := hibernateRequestService(t, "stand-by")
 			requestHibernate(t, s, "hibernate-for:3600")
 			if ack != "timeout" {
-				s.onWakeTimerAckSeconds(ack)
+				_ = s.onWakeTimerAckSeconds(ack)
 			}
-			s.machine.SendSync(librefsm.Event{ID: fsm.EvSuspendImminentTimeout})
+			_ = s.machine.SendSync(librefsm.Event{ID: fsm.EvSuspendImminentTimeout})
 			flushHibernateEvents(t, s)
 			flushHibernateEvents(t, s)
 			if ack == "3600" {

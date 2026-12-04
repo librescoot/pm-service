@@ -282,7 +282,7 @@ func TestSocketStatusAndBounds(t *testing.T) {
 	if err = json.NewDecoder(conn).Decode(&response); err != nil || !response.OK || response.Quality.BootID != "boot" {
 		t.Fatal(response, err)
 	}
-	conn.Close()
+	_ = conn.Close()
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal(info, err)
@@ -392,7 +392,7 @@ func TestSocketRejectsOversizedAndUnknownFields(t *testing.T) {
 	if err = json.NewDecoder(c).Decode(&r); err != nil || r.OK {
 		t.Fatal(r, err)
 	}
-	c.Close()
+	_ = c.Close()
 	c, err = net.Dial("unix", path)
 	if err != nil {
 		t.Fatal(err)
@@ -403,7 +403,7 @@ func TestSocketRejectsOversizedAndUnknownFields(t *testing.T) {
 	if n, _ := c.Read(buf[:]); n != 0 {
 		t.Fatal("oversized request answered")
 	}
-	c.Close()
+	_ = c.Close()
 }
 func TestExternalTimeInvalidatesNRF(t *testing.T) {
 	e, c, ch, _, _ := newTestEngine(t)
@@ -727,7 +727,7 @@ func TestControlSocketTransportAndSuspendUnknown(t *testing.T) {
 	// The socket file exists from bind onwards, before the server listens.
 	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
 		if probe, err := net.Dial("unix", path); err == nil {
-			probe.Close()
+			_ = probe.Close()
 			break
 		}
 		if time.Now().After(deadline) {
@@ -759,7 +759,7 @@ func TestControlSocketTransportAndSuspendUnknown(t *testing.T) {
 	if !result.OK {
 		t.Fatal(result)
 	}
-	datagram.SetReadDeadline(time.Now().Add(time.Second))
+	_ = datagram.SetReadDeadline(time.Now().Add(time.Second))
 	packet := make([]byte, 64)
 	n, _, err := datagram.ReadFromUnix(packet)
 	if err != nil || n < 32 {

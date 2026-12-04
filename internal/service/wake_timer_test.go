@@ -65,12 +65,12 @@ func TestWakeTimerAckLatchSurvivesReentry(t *testing.T) {
 
 func TestWakeTimerWaitIgnoresDisarmEcho(t *testing.T) {
 	s := newHibernateForService(t)
-	s.onWakeTimerAckSeconds("0")
+	_ = s.onWakeTimerAckSeconds("0")
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		time.Sleep(5 * time.Millisecond)
-		s.onWakeTimerAckSeconds("3600")
+		_ = s.onWakeTimerAckSeconds("3600")
 	}()
 	if !s.waitForWakeTimer(time.Second) {
 		t.Fatal("a disarm echo prevented confirmation of the requested duration")

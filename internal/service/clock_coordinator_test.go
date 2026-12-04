@@ -72,7 +72,7 @@ func TestRecoverClockPreparationUsesPersistedGeneration(t *testing.T) {
 			} else {
 				_ = json.NewEncoder(c).Encode(clockcontrol.Response{OK: true})
 			}
-			c.Close()
+			_ = c.Close()
 		}
 	}()
 	if err := recoverClockPreparation(); err != nil {
@@ -255,7 +255,7 @@ func TestSuspendRecoversLostPrepareReply(t *testing.T) {
 			if i != 1 {
 				_ = json.NewEncoder(conn).Encode(clockcontrol.Response{OK: true, Quality: clockcontrol.Quality{BootID: "boot", Generation: 1, Preparing: i == 2, Source: "unknown", Outcome: "available"}})
 			}
-			conn.Close()
+			_ = conn.Close()
 		}
 	}()
 	s := &Service{logger: log.New(io.Discard, "", 0)}

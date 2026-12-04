@@ -45,7 +45,7 @@ func run() error {
 				_, _ = fmt.Fprintln(c, `{"op":"status"}`)
 				var r clockcontrol.Response
 				err = json.NewDecoder(bufio.NewReader(c)).Decode(&r)
-				c.Close()
+				_ = c.Close()
 				if err == nil && r.OK && r.Quality.Source != "" && r.Quality.Source != "unknown" {
 					return nil
 				}

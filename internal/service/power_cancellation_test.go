@@ -13,7 +13,7 @@ import (
 func cancellationService(t *testing.T, state librefsm.StateID, target string) (*Service, *[]string) {
 	t.Helper()
 	s := hibernateRequestService(t, "stand-by")
-	s.machine.Stop()
+	_ = s.machine.Stop()
 	s.fsmData.TargetPowerState = target
 	s.suspendWhenOnline = false
 	for _, slot := range []string{"0", "1"} {
@@ -81,10 +81,10 @@ func TestLateSuspendBlockerCancelsBeforeIssuing(t *testing.T) {
 				case "idle-pack-inserted":
 					setPowerInput(t, s, "battery:1", "present", "true")
 				case "online-policy-changed":
-					s.onSuspendWhenOnlineSetting("true")
+					_ = s.onSuspendWhenOnlineSetting("true")
 					flushHibernateEvents(t, s)
 					setPowerInput(t, s, "remote-access", "wireguard", "connected")
-					s.onSuspendWhenOnlineSetting("false")
+					_ = s.onSuspendWhenOnlineSetting("false")
 				default:
 					setPowerInput(t, s, "remote-access", "wireguard", "connected")
 				}
@@ -125,9 +125,9 @@ func TestRecoveredSupplyCancelsOnlyAutomaticHibernate(t *testing.T) {
 				setPowerInput(t, s, "battery:1", "present", "true")
 				setPowerInput(t, s, "battery:1", "charge", "100")
 				setPowerInput(t, s, "battery:1", "state", "active")
-				s.onBatteryPresentChanged("1", "true")
-				s.onBatteryChargeChanged("1", "100")
-				s.onBatteryStateChanged("1", "active")
+				_ = s.onBatteryPresentChanged("1", "true")
+				_ = s.onBatteryChargeChanged("1", "100")
+				_ = s.onBatteryStateChanged("1", "active")
 				flushHibernateEvents(t, s)
 				flushHibernateEvents(t, s)
 				if automatic {
@@ -155,8 +155,8 @@ func TestRecoveryPreservesExplicitPowerTargets(t *testing.T) {
 			setPowerInput(t, s, "battery:1", "present", "true")
 			setPowerInput(t, s, "battery:1", "charge", "100")
 			setPowerInput(t, s, "battery:1", "state", "active")
-			s.onBatteryPresentChanged("1", "true")
-			s.onBatteryStateChanged("1", "active")
+			_ = s.onBatteryPresentChanged("1", "true")
+			_ = s.onBatteryStateChanged("1", "active")
 			flushHibernateEvents(t, s)
 			if !s.machine.IsInState(fsm.StateWaitingInhibitors) || s.fsmData.TargetPowerState != target || len(*pushed) != 1 || (*pushed)[0] != "disable" {
 				t.Fatalf("explicit request altered: state=%v target=%s modem=%v", s.machine.CurrentState(), s.fsmData.TargetPowerState, *pushed)

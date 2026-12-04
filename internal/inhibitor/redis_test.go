@@ -17,7 +17,7 @@ func TestRedisSyncFollowsRewrittenEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { client.Close() })
+	t.Cleanup(func() { _ = client.Close() })
 	logger := log.New(io.Discard, "", 0)
 	changes := 0
 	m := &Manager{logger: logger, onChange: func() { changes++ }}

@@ -30,7 +30,7 @@ func Serve(ctx context.Context, path string, e *Engine) error {
 	if err = os.Chmod(path, 0600); err != nil {
 		return err
 	}
-	go func() { <-ctx.Done(); ln.Close() }()
+	go func() { <-ctx.Done(); _ = ln.Close() }()
 	slots := make(chan struct{}, 16)
 	for {
 		c, err := ln.Accept()
@@ -44,7 +44,7 @@ func Serve(ctx context.Context, path string, e *Engine) error {
 		case slots <- struct{}{}:
 			go func() { defer func() { <-slots }(); handle(c, e) }()
 		default:
-			c.Close()
+			_ = c.Close()
 		}
 	}
 }
