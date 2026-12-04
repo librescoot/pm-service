@@ -724,8 +724,10 @@ func TestControlSocketTransportAndSuspendUnknown(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- Serve(ctx, path, e) }()
+	// The socket file exists from bind onwards, before the server listens.
 	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
-		if _, err := os.Stat(path); err == nil {
+		if probe, err := net.Dial("unix", path); err == nil {
+			probe.Close()
 			break
 		}
 		if time.Now().After(deadline) {
