@@ -147,9 +147,6 @@ type Service struct {
 	// scheduledMarkerPath records that the last shutdown was a scheduled
 	// hibernation (see writeScheduledHibernateMarker). Injectable for tests.
 	scheduledMarkerPath string
-	// clockImplausibleLogged debounces the one-shot warning in the time-sync
-	// poller; only that goroutine touches it.
-	clockImplausibleLogged bool
 
 	// Setting A ("keep remotely reachable scooters awake"):
 	// pm.suspend-when-online only matters when no main battery is present. The

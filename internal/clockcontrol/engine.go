@@ -202,7 +202,7 @@ func (e *Engine) Submit(r Request) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	now, bt, err := e.clock.Now()
+	_, bt, err := e.clock.Now()
 	if err != nil {
 		return err
 	}
@@ -249,7 +249,7 @@ func (e *Engine) Submit(r Request) error {
 		}
 	}
 	q := e.statusLocked()
-	now, bt, err = e.clock.Now()
+	now, bt, err := e.clock.Now()
 	if err != nil {
 		return err
 	}
