@@ -207,6 +207,16 @@ func TestModemBlockDoesNotPreventVehiclePreparation(t *testing.T) {
 	}
 }
 
+func TestFinalTelemetryHoldDoesNotPreventVehiclePreparation(t *testing.T) {
+	s := hibernateRequestService(t, "parked")
+	s.inhibitorManager.AddInhibitor("librescoot-modem", "power", "modem active", inhibitor.TypeBlock)
+	s.inhibitorManager.AddInhibitor("radio-gaga", "final telemetry", "keep cellular connectivity until final telemetry is sent", inhibitor.TypeBlock)
+	requestHibernate(t, s, "hibernate-for:3600")
+	if s.fsmData.HibernateRequestID == "" {
+		t.Fatal("radio-gaga's final telemetry hold prevented vehicle preparation")
+	}
+}
+
 func TestAutomaticHibernateDoesNotPrepareVehicle(t *testing.T) {
 	for _, event := range []librefsm.EventID{fsm.EvPowerHibernate, fsm.EvPowerHibernateFor, fsm.EvHibernationTimerExpired} {
 		t.Run(string(event), func(t *testing.T) {

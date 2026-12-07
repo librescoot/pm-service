@@ -8,6 +8,7 @@ import (
 
 	"github.com/librescoot/librefsm"
 	"github.com/librescoot/pm-service/internal/fsm"
+	"github.com/librescoot/pm-service/internal/inhibitor"
 	redis_ipc "github.com/librescoot/redis-ipc"
 )
 
@@ -45,10 +46,26 @@ func (s *Service) explicitHibernateState(target string) (string, error) {
 	}
 	// Vehicle preparation can interrupt dashboard work. Real block inhibitors
 	// must be respected before that preparation, not just before MDB poweroff.
-	if state == "parked" && s.inhibitorManager.HasBlockingInhibitors(target, false) && !s.hasOnlyModemBlockingInhibitors(target) {
+	if state == "parked" && s.blocksVehiclePreparation(target) {
 		return "", fmt.Errorf("vehicle preparation blocked by power inhibitor")
 	}
 	return state, nil
+}
+
+// releasedWhenImminent reports holds that their owners keep while running and
+// release in response to the imminent power state, which only follows vehicle
+// preparation: the modem's, and radio-gaga's final telemetry flush.
+func releasedWhenImminent(inh *inhibitor.Inhibitor) bool {
+	return inh.Who == "librescoot-modem" || inh.Who == "radio-gaga"
+}
+
+func (s *Service) blocksVehiclePreparation(target string) bool {
+	for _, inh := range s.inhibitorManager.GetInhibitors() {
+		if inh.Blocks(target, false) && !releasedWhenImminent(inh) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) CanAcceptExplicitHibernate(c *librefsm.Context) bool {
