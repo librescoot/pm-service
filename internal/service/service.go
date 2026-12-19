@@ -177,6 +177,7 @@ type Service struct {
 
 	// scheduler drives cron-based "hibernate every N at HH:MM for D" plans.
 	scheduler *hibernation.Scheduler
+	parking   parkingWindow
 
 	// librefsm
 	machine *librefsm.Machine
@@ -273,6 +274,7 @@ func (s *Service) Run(ctx context.Context) error {
 		formatOptionalTime(buildTs), formatOptionalTime(hwClock), formatOptionalTime(s.clockFloor))
 	if vehicleState, err := s.redis.HGet("vehicle", "state"); err == nil && vehicleState != "" {
 		s.fsmData.VehicleState = vehicleState
+		s.parking.observe(vehicleState, time.Now())
 		s.lastDitchVehicleStandby = (vehicleState == "stand-by")
 		s.logger.Printf("Initial vehicle state: %s", vehicleState)
 	}
@@ -358,6 +360,10 @@ func (s *Service) Run(ctx context.Context) error {
 		s.wakeTimerMaxSeconds,
 		func(wakeSeconds uint32) {
 			if s.machine == nil || wakeSeconds == 0 {
+				return
+			}
+			if !s.scheduledLocationAllowed(time.Now()) {
+				s.logger.Printf("Skipping scheduled hibernation: no matching parking location")
 				return
 			}
 			// Record that this shutdown is a scheduled hibernation. The next
@@ -549,6 +555,7 @@ func (s *Service) Run(ctx context.Context) error {
 // Redis handlers - send FSM events only, no fsmData writes
 
 func (s *Service) onVehicleStateChanged(vehicleState string) error {
+	s.parking.observe(vehicleState, time.Now())
 	s.lastDitchMu.Lock()
 	s.lastDitchVehicleStandby = (vehicleState == "stand-by")
 	s.lastDitchMu.Unlock()

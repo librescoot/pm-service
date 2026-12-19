@@ -26,6 +26,8 @@ Explicit `hibernate`, `hibernate-manual`, and `hibernate-for:<seconds>` requests
 
 `hibernate-auto`, the idle timer, reserve-power protection, and scheduled hibernation do not initiate vehicle locking. Scheduled hibernation waits for usable NTP, GPS, or explicitly supplied user time after PM starts, then trusts the clock as long as it keeps pace with elapsed boot time. Normal NTP polling intervals, loss of GPS or network access, and an unavailable clock coordinator do not revoke that calendar trust. A clock that falls behind elapsed boot time by more than two minutes, including time lost during suspend, requires revalidation. Deferred hibernation keeps its original wake-by deadline.
 
+When locations are configured, PM checks the last GPS fix at dispatch, including after a deferred lock. It must fall inside at least one circle and come from the last 30 seconds of the ride or the subsequent parking period. GPS can sleep for hours after parking. If PM did not observe the ride, it uses the start of stand-by as the reference. Invalid circles or an unknown parking location skip that occurrence. The filter does not affect manual commands, the idle timer or reserve-power protection.
+
 Vehicle preparation uses `scooter:state` command `prepare-hibernate:<request-id>` and a matching `power-manager[hibernate-request-id]`. Vehicle rejection reports `hibernate-preparation-failed:<request-id>` on `scooter:power`. Preparation times out after 30 seconds. Cancellation, shutdown interruption, and PM restart invalidate outstanding preparation; cancellation also disarms the wake timer and does not unlock the vehicle.
 
 It accepts `ondemand`, `powersave`, and `performance` from `scooter:governor`.
@@ -68,6 +70,7 @@ The service also watches these fields in the `settings` hash:
 | `pm.scheduled-hibernate-enabled` | `false` | Enables cron-based hibernation. |
 | `pm.scheduled-hibernate-cron` | empty | Scheduled hibernation cron expression. |
 | `pm.scheduled-hibernate-duration` | empty | Scheduled hibernation duration. |
+| `pm.scheduled-hibernate-geofences` | `[]` | JSON string of `[latitude, longitude, radius_m]` circles, e.g. `[[52.52,13.405,150],[52.51,13.39,100]]`. Empty means anywhere. |
 
 A valid `pm.default-state` overrides the command-line fallback. Boolean settings use the lowercase `true`/`false` form.
 
