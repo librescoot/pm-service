@@ -26,14 +26,18 @@ type mockActions struct {
 	onPowerCommandCount       int
 	onLastDitchTriggeredCount int
 	onLastDitchWakeupCount    int
+	enterWaitingCount         int
 	enterIssuingStarted       chan struct{}
 	releaseEnterIssuing       chan struct{}
 }
 
-func (m *mockActions) EnterPreSuspend(c *librefsm.Context) error        { return nil }
-func (m *mockActions) EnterSuspendImminent(c *librefsm.Context) error   { return nil }
-func (m *mockActions) EnterLowPowerImminent(c *librefsm.Context) error  { return nil }
-func (m *mockActions) EnterWaitingInhibitors(c *librefsm.Context) error { return nil }
+func (m *mockActions) EnterPreSuspend(c *librefsm.Context) error       { return nil }
+func (m *mockActions) EnterSuspendImminent(c *librefsm.Context) error  { return nil }
+func (m *mockActions) EnterLowPowerImminent(c *librefsm.Context) error { return nil }
+func (m *mockActions) EnterWaitingInhibitors(c *librefsm.Context) error {
+	m.enterWaitingCount++
+	return nil
+}
 func (m *mockActions) EnterIssuingLowPower(c *librefsm.Context) error {
 	if m.enterIssuingStarted != nil {
 		m.enterIssuingStarted <- struct{}{}
@@ -55,6 +59,9 @@ func (m *mockActions) HasOnlyModemInhibitors(c *librefsm.Context) bool {
 }
 func (m *mockActions) CanProceedPastModemWait(c *librefsm.Context) bool {
 	return m.canProceedPastModemWait
+}
+func (m *mockActions) IsVehicleInStandby(c *librefsm.Context) bool {
+	return !m.vehicleNotInStandby
 }
 func (m *mockActions) IsVehicleNotInStandby(c *librefsm.Context) bool {
 	return m.vehicleNotInStandby
@@ -1507,4 +1514,25 @@ func TestIssuingLowPowerAbortReturnsToRunning(t *testing.T) {
 			t.Errorf("Expected StateRunning after EvPowerRun abort, got %v", machine.CurrentState())
 		}
 	})
+}
+
+// Entering the state is what starts its timeout, so an expired wait that cannot
+// proceed has to re-enter or a modem hold left over later never expires.
+func TestBlockedInhibitorWaitRestartsTimeout(t *testing.T) {
+	actions := &mockActions{hasBlockingInhibitors: true}
+	machine, err := fsm.NewDefinition(actions, time.Hour, time.Hour).Initial(fsm.StateWaitingInhibitors).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := machine.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = machine.Stop() }()
+	before := actions.enterWaitingCount
+	if err := machine.SendSync(librefsm.Event{ID: fsm.EvInhibitorWaitTimeout}); err != nil {
+		t.Fatal(err)
+	}
+	if actions.enterWaitingCount != before+1 || machine.CurrentState() != fsm.StateWaitingInhibitors {
+		t.Fatalf("entered %d times, state %s", actions.enterWaitingCount-before, machine.CurrentState())
+	}
 }

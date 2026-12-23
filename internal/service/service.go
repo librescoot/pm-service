@@ -45,6 +45,11 @@ const (
 	// still hibernates — just not within the first 5 minutes of boot.
 	lastDitchHibernateBootGrace = 5 * time.Minute
 
+	// lastDitchSupplyGrace is how long a charged pack may sit in stand-by
+	// without powering the scooter before it stops counting as a supply. It
+	// covers a pack being swapped, authenticated or recovered.
+	lastDitchSupplyGrace = 5 * time.Minute
+
 	// lastDitchTelemetryWait bounds how long a wake that is about to re-suspend
 	// (no usable main battery) waits for post-resume aux/CBB telemetry before
 	// the last-ditch guard runs. The realtime stream is off during suspend, so
@@ -121,6 +126,14 @@ type Service struct {
 	battery1Charge   int
 	auxVoltageMv     int  // millivolts, -1 if unknown
 	auxLowLatched    bool // Schmitt latch: true once below enter, until above exit
+	battery0Active   bool
+	battery1Active   bool
+	mainPowerOn      bool // 48V rail detected, independent of the BMS state
+	battery0Usable   bool // present and not known empty, as of the last update
+	battery1Usable   bool
+	// unsuppliedSince is when a usable pack last stopped powering the scooter
+	// in stand-by; zero while supplied, without a usable pack or in use.
+	unsuppliedSince time.Time
 	// lastDitchVehicleStandby mirrors vehicle.state == "stand-by" for the
 	// sendLastDitchCheck pre-filter only; CanEnterLowPowerState remains the
 	// authoritative vehicle-state guard inside the FSM.
@@ -129,7 +142,8 @@ type Service struct {
 	// lastDitchGraceUntil is set once in Run() before any watcher starts;
 	// the trigger condition reports false before this instant.
 	lastDitchGraceUntil time.Time
-	lastDitchGraceLog   bool // one-shot: suppression has been logged this boot
+	lastDitchGraceBoot  time.Duration // same deadline on the suspend-inclusive clock
+	lastDitchGraceLog   bool          // one-shot: suppression has been logged this boot
 
 	// Settings overrides for the wake timer; protected by settingsMu.
 	settingsMu              sync.Mutex
@@ -289,10 +303,18 @@ func (s *Service) Run(ctx context.Context) error {
 	if s.fsmData.Battery0State == "active" || s.fsmData.Battery1State == "active" {
 		s.fsmData.BatteryState = "active"
 	}
+	s.battery0Active = s.fsmData.Battery0State == "active"
+	s.battery1Active = s.fsmData.Battery1State == "active"
+	if v, err := s.redis.HGet("vehicle", "main-power"); err == nil {
+		s.mainPowerOn = v == "on"
+	}
 
 	// Seed last-ditch hibernate inputs from current Redis state. The boot
 	// grace deadline must be set before any watcher can call the evaluator.
 	s.lastDitchGraceUntil = time.Now().Add(lastDitchHibernateBootGrace)
+	if boot, err := s.bootElapsed(); err == nil {
+		s.lastDitchGraceBoot = boot + lastDitchHibernateBootGrace
+	}
 	if v, err := s.redis.HGet("battery:0", "present"); err == nil && v != "" {
 		s.battery0Present = parseBool(v)
 	}
@@ -442,6 +464,7 @@ func (s *Service) Run(ctx context.Context) error {
 	// FSM is running; callbacks send events which are processed by FSM actions.
 	if err := s.redis.NewHashWatcher("vehicle").
 		OnField("state", s.onVehicleStateChanged).
+		OnField("main-power", s.onMainPowerChanged).
 		StartWithSync(); err != nil {
 		return fmt.Errorf("failed to start vehicle state watcher: %v", err)
 	}
@@ -502,10 +525,11 @@ func (s *Service) Run(ctx context.Context) error {
 	// Re-check the last-ditch condition once the boot grace expires, so a
 	// trigger suppressed during the grace still fires even if no further
 	// battery/CBB/aux updates arrive.
+	bootGrace := time.Until(s.lastDitchGraceUntil) + time.Second
 	go func() {
 		select {
 		case <-ctx.Done():
-		case <-time.After(time.Until(s.lastDitchGraceUntil) + time.Second):
+		case <-time.After(bootGrace):
 			s.sendLastDitchCheck()
 		}
 	}()
@@ -558,6 +582,7 @@ func (s *Service) onVehicleStateChanged(vehicleState string) error {
 	s.parking.observe(vehicleState, time.Now())
 	s.lastDitchMu.Lock()
 	s.lastDitchVehicleStandby = (vehicleState == "stand-by")
+	s.updateSupplyLocked()
 	s.lastDitchMu.Unlock()
 	if s.machine != nil {
 		s.machine.Send(librefsm.Event{
@@ -577,7 +602,25 @@ func (s *Service) onVehicleStateChanged(vehicleState string) error {
 	return nil
 }
 
+func (s *Service) onMainPowerChanged(v string) error {
+	s.lastDitchMu.Lock()
+	s.mainPowerOn = v == "on"
+	s.updateSupplyLocked()
+	s.lastDitchMu.Unlock()
+	s.sendLastDitchCheck()
+	return nil
+}
+
 func (s *Service) onBatteryStateChanged(slot, newState string) error {
+	s.lastDitchMu.Lock()
+	switch slot {
+	case "0":
+		s.battery0Active = newState == "active"
+	case "1":
+		s.battery1Active = newState == "active"
+	}
+	s.updateSupplyLocked()
+	s.lastDitchMu.Unlock()
 	if s.machine != nil {
 		payload := fsm.BatteryStatePayload{Slot: slot, State: newState}
 		if newState == "active" {
@@ -599,6 +642,7 @@ func (s *Service) onBatteryPresentChanged(slot, v string) error {
 	case "1":
 		s.battery1Present = present
 	}
+	s.updateSupplyLocked()
 	s.lastDitchMu.Unlock()
 	s.sendLastDitchCheck()
 	return nil
@@ -613,6 +657,7 @@ func (s *Service) onBatteryChargeChanged(slot, v string) error {
 	case "1":
 		s.battery1Charge = charge
 	}
+	s.updateSupplyLocked()
 	s.lastDitchMu.Unlock()
 	s.sendLastDitchCheck()
 	return nil
@@ -661,10 +706,35 @@ func (s *Service) setAuxVoltageLocked(mv int) {
 	}
 }
 
+// updateSupplyLocked tracks how long a usable pack has left the scooter without
+// main power. An unknown BMS state is not evidence of supply. A newly usable
+// pack restarts the clock so it can come online. Callers must hold lastDitchMu.
+func (s *Service) updateSupplyLocked() {
+	usable0 := s.battery0Present && s.battery0Charge != 0
+	usable1 := s.battery1Present && s.battery1Charge != 0
+	inserted := (usable0 && !s.battery0Usable) || (usable1 && !s.battery1Usable)
+	s.battery0Usable, s.battery1Usable = usable0, usable1
+
+	supplied := s.battery0Active || s.battery1Active || s.mainPowerOn
+	if !s.lastDitchVehicleStandby || supplied || (!usable0 && !usable1) {
+		s.unsuppliedSince = time.Time{}
+		return
+	}
+	if s.unsuppliedSince.IsZero() || inserted {
+		s.unsuppliedSince = time.Now()
+		time.AfterFunc(lastDitchSupplyGrace+time.Second, func() {
+			if s.ctx.Err() == nil {
+				s.sendLastDitchCheck()
+			}
+		})
+	}
+}
+
 // lastDitchTriggeredLocked reports whether the last-ditch hibernate condition
 // currently holds:
 //
-//	(both main slots missing — present=false OR charge==0)
+//	(both main slots missing — present=false OR charge==0 — or a usable pack
+//	 that has not powered the scooter for lastDitchSupplyGrace in stand-by)
 //	AND
 //	(CBB present and charge < lastDitchHibernateCBBThreshold OR aux below the
 //	 Schmitt threshold).
@@ -681,9 +751,10 @@ func (s *Service) lastDitchTriggeredLocked() bool {
 	slot0Missing := !s.battery0Present || s.battery0Charge == 0
 	slot1Missing := !s.battery1Present || s.battery1Charge == 0
 	bothMissing := slot0Missing && slot1Missing
+	unsupplied := !s.unsuppliedSince.IsZero() && time.Since(s.unsuppliedSince) >= lastDitchSupplyGrace
 	cbbLow := s.cbBatteryPresent && cbb >= 0 && cbb < lastDitchHibernateCBBThreshold
 
-	if !(bothMissing && (cbbLow || s.auxLowLatched)) {
+	if !((bothMissing || unsupplied) && (cbbLow || s.auxLowLatched)) {
 		return false
 	}
 	if remaining := time.Until(s.lastDitchGraceUntil); remaining > 0 {
@@ -782,6 +853,9 @@ func (s *Service) refreshLastDitchInputs() {
 	b1Present := read("battery:1", "present")
 	b0Charge := read("battery:0", "charge")
 	b1Charge := read("battery:1", "charge")
+	b0State := read("battery:0", "state")
+	b1State := read("battery:1", "state")
+	mainPower := read("vehicle", "main-power")
 	cbbPresent := read("cb-battery", "present")
 	cbb := read("cb-battery", "charge")
 	aux := read("aux-battery", "voltage")
@@ -801,6 +875,16 @@ func (s *Service) refreshLastDitchInputs() {
 	if b1Charge.ok {
 		s.battery1Charge = parseChargeOrUnknown(b1Charge.value)
 	}
+	if b0State.ok {
+		s.battery0Active = b0State.value == "active"
+	}
+	if b1State.ok {
+		s.battery1Active = b1State.value == "active"
+	}
+	if mainPower.ok {
+		s.mainPowerOn = mainPower.value == "on"
+	}
+	s.updateSupplyLocked()
 	if cbbPresent.ok {
 		s.cbBatteryPresent = parseBool(cbbPresent.value)
 	}
@@ -881,7 +965,7 @@ func (s *Service) logLastDitchTrigger() {
 	default:
 		reserve = fmt.Sprintf("aux=%d mV", auxMv)
 	}
-	s.logger.Printf("Last-ditch hibernate: no main battery, %s — hibernating", reserve)
+	s.logger.Printf("Last-ditch hibernate: no main battery supply, %s — hibernating", reserve)
 }
 
 // OnLastDitchTriggered logs the trigger and records both the automatic
@@ -1248,7 +1332,9 @@ func (s *Service) EnterWaitingInhibitors(c *librefsm.Context) error {
 	if s.cancelIneligibleLowPower(c) {
 		return nil
 	}
-	s.logger.Printf("Entering waiting-for-inhibitors state")
+	if c.FromState != fsm.StateWaitingInhibitors {
+		s.logger.Printf("Entering waiting-for-inhibitors state")
+	}
 	if s.fsmData.HibernateRequestID != "" {
 		s.setHibernateStatus("waiting-inhibitors", "")
 	}
@@ -1267,6 +1353,7 @@ func (s *Service) EnterWaitingInhibitors(c *librefsm.Context) error {
 
 func (s *Service) EnterIssuingLowPower(c *librefsm.Context) error {
 	s.logger.Printf("Entering issuing-low-power state")
+	s.fsmData.LowPowerStateIssued = false
 
 	if s.cancelIneligibleLowPower(c) {
 		return nil
@@ -1318,7 +1405,12 @@ func (s *Service) EnterIssuingLowPower(c *librefsm.Context) error {
 	}
 
 	// Close the race between the initial inhibitor gate and the systemd call.
-	if s.hasBlockingInhibitors(s.fsmData.TargetPowerState) {
+	// An expired wait has already allowed for a modem that keeps its hold.
+	blocked := !s.HasNoBlockingInhibitors(c)
+	if c.Event != nil && c.Event.ID == fsm.EvInhibitorWaitTimeout {
+		blocked = !s.CanProceedPastModemWait(c)
+	}
+	if blocked {
 		s.logger.Printf("Blocking inhibitor appeared before issuing %s; returning to inhibitor wait", target)
 		c.Send(librefsm.Event{ID: fsm.EvLateBlockingInhibitor})
 		return nil
@@ -1368,6 +1460,7 @@ func (s *Service) EnterIssuingLowPower(c *librefsm.Context) error {
 			time.Sleep(suspendQuiesceMargin)
 		case <-time.After(suspendQuiesceTimeout):
 			s.logger.Printf("No confirmation that the nRF was told; aborting suspend to avoid the wake loop")
+			s.fsmData.LowPowerStateIssued = false
 			s.enableModem()
 			c.Send(librefsm.Event{
 				ID:      fsm.EvPowerRun,
@@ -1437,7 +1530,10 @@ func (s *Service) EnterIssuingLowPower(c *librefsm.Context) error {
 
 	if err := s.systemdClient.IssueCommand(target); err != nil {
 		s.fsmData.LowPowerStateIssued = false
-		return fmt.Errorf("failed to issue %s command: %v", target, err)
+		s.logger.Printf("Failed to issue %s command: %v; returning to running", target, err)
+		s.clearHibernateRequest("failed", "power command rejected")
+		c.Send(librefsm.Event{ID: fsm.EvPowerRun, Payload: fsm.PowerCommandPayload{TargetState: fsm.TargetRun}})
+		return nil
 	}
 	// For poweroff/reboot, the system will have stopped - we won't reach here
 
@@ -1497,6 +1593,7 @@ func (s *Service) handleWakeupAfterSuspend(c *librefsm.Context) {
 	// battery that went active during suspend would still read as inactive and
 	// the next stand-by would suspend an active scooter.
 	s.refreshBatteryStateFromRedis()
+	s.expireBootGraceAfterSuspend()
 
 	// If this wake is headed back into suspend with no usable main battery,
 	// the last-ditch hibernate guard must see post-resume aux/CBB rather than
@@ -1542,6 +1639,22 @@ func (s *Service) handleWakeupAfterSuspend(c *librefsm.Context) {
 		ID:      eventID,
 		Payload: fsm.WakeupPayload{Reason: wakeupReason},
 	})
+}
+
+// expireBootGraceAfterSuspend counts time asleep towards the boot grace. The
+// deadline itself runs on CLOCK_MONOTONIC, which stops in suspend, so a scooter
+// that only wakes briefly every few hours would otherwise stay in it for days.
+func (s *Service) expireBootGraceAfterSuspend() {
+	boot, err := s.bootElapsed()
+	if err != nil {
+		s.logger.Printf("Cannot read boot time for last-ditch grace: %v", err)
+		return
+	}
+	if s.lastDitchGraceBoot > 0 && boot >= s.lastDitchGraceBoot {
+		s.lastDitchMu.Lock()
+		s.lastDitchGraceUntil = time.Time{}
+		s.lastDitchMu.Unlock()
+	}
 }
 
 // Guards
@@ -1642,6 +1755,10 @@ func (s *Service) HasOnlyModemInhibitors(c *librefsm.Context) bool {
 func (s *Service) CanProceedPastModemWait(c *librefsm.Context) bool {
 	target := s.fsmData.TargetPowerState
 	return !s.hasBlockingInhibitors(target) || s.hasOnlyModemBlockingInhibitors(target)
+}
+
+func (s *Service) IsVehicleInStandby(c *librefsm.Context) bool {
+	return s.vehicleStateFromContext(c) == "stand-by"
 }
 
 func (s *Service) IsVehicleNotInStandby(c *librefsm.Context) bool {
@@ -1985,6 +2102,11 @@ func (s *Service) publishFSMState(state librefsm.StateID) {
 	case fsm.StateWaitingInhibitors:
 		redisState = s.mapPowerStateToRedis(s.fsmData.TargetPowerState + "-imminent")
 	case fsm.StateIssuingLowPower:
+		// bluetooth-service turns the final hibernate state into the nRF's
+		// power-cut request, so an aborted attempt must not announce it.
+		if !s.fsmData.LowPowerStateIssued {
+			return
+		}
 		redisState = s.mapPowerStateToRedis(s.fsmData.TargetPowerState)
 	case fsm.StateSuspended:
 		redisState = s.mapPowerStateToRedis(s.fsmData.TargetPowerState)

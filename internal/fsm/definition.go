@@ -242,10 +242,10 @@ func NewDefinition(actions Actions, preSuspendDelay, suspendImminentDelay time.D
 			librefsm.WithAction(actions.OnPowerCommand),
 		).
 
-		// Last-ditch check upgrades a pending suspend to hibernate. There is
-		// deliberately NO check transition from LowPowerImminent or
-		// WaitingInhibitors: a self-restart there would reset the imminent
-		// sequence on every aux/CBB update and could stall the poweroff.
+		// Last-ditch check upgrades a pending suspend to hibernate, including one
+		// held up by an inhibitor. IsLastDitchApplicableTarget keeps later checks
+		// from restarting the hibernate countdown. LowPowerImminent deliberately
+		// has no check transition for the same reason.
 		Transition(StatePreSuspend, EvLastDitchCheck, StateLowPowerImminent,
 			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.IsPowerCommandHigherPriority, actions.CanEnterLowPowerState),
 			librefsm.WithAction(actions.OnLastDitchTriggered),
@@ -373,6 +373,13 @@ func NewDefinition(actions Actions, preSuspendDelay, suspendImminentDelay time.D
 		Transition(StateWaitingInhibitors, EvInhibitorWaitTimeout, StateIssuingLowPower,
 			librefsm.WithGuard(actions.CanProceedPastModemWait),
 		).
+		// Re-arm the bounded wait, so a modem hold that outlives a real blocker
+		// still expires.
+		Transition(StateWaitingInhibitors, EvInhibitorWaitTimeout, StateWaitingInhibitors).
+		Transition(StateWaitingInhibitors, EvLastDitchCheck, StateLowPowerImminent,
+			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.IsPowerCommandHigherPriority, actions.CanEnterLowPowerState),
+			librefsm.WithAction(actions.OnLastDitchTriggered),
+		).
 		Transition(StateWaitingInhibitors, EvDefaultStateChanged, StateWaitingInhibitors,
 			librefsm.WithGuard(actions.IsAutomaticLastDitch),
 			librefsm.WithAction(actions.OnLastDitchDefaultStateChanged),
@@ -491,12 +498,13 @@ func NewDefinition(actions Actions, preSuspendDelay, suspendImminentDelay time.D
 		// (e.g. the CBB drained during suspend), go straight to hibernate
 		// instead of re-entering the suspend loop. Declared before the
 		// regular wake transitions — guards are tried in declaration order.
+		// CanEnterLowPowerState would judge the suspend being replaced.
 		Transition(StateIssuingLowPower, EvWakeup, StateLowPowerImminent,
-			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.CanEnterLowPowerState),
+			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.IsVehicleInStandby),
 			librefsm.WithAction(actions.OnLastDitchWakeup),
 		).
 		Transition(StateIssuingLowPower, EvWakeupRTC, StateLowPowerImminent,
-			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.CanEnterLowPowerState),
+			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.IsVehicleInStandby),
 			librefsm.WithAction(actions.OnLastDitchWakeup),
 		).
 
@@ -530,11 +538,11 @@ func NewDefinition(actions Actions, preSuspendDelay, suspendImminentDelay time.D
 
 		// Last-ditch wake routing (see IssuingLowPower note above)
 		Transition(StateSuspended, EvWakeup, StateLowPowerImminent,
-			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.CanEnterLowPowerState),
+			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.IsVehicleInStandby),
 			librefsm.WithAction(actions.OnLastDitchWakeup),
 		).
 		Transition(StateSuspended, EvWakeupRTC, StateLowPowerImminent,
-			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.CanEnterLowPowerState),
+			librefsm.WithGuards(actions.IsLastDitchTriggered, actions.IsLastDitchApplicableTarget, actions.IsVehicleInStandby),
 			librefsm.WithAction(actions.OnLastDitchWakeup),
 		).
 

@@ -171,6 +171,7 @@ type Actions interface {
 	HasNoBlockingInhibitors(c *librefsm.Context) bool
 	HasOnlyModemInhibitors(c *librefsm.Context) bool
 	CanProceedPastModemWait(c *librefsm.Context) bool
+	IsVehicleInStandby(c *librefsm.Context) bool
 	IsVehicleNotInStandby(c *librefsm.Context) bool
 	IsTargetNotRun(c *librefsm.Context) bool
 	IsBatteryNotActive(c *librefsm.Context) bool
